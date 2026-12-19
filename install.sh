@@ -34,7 +34,7 @@ LOCAL_BIN="$HOME/.local/bin"
 ROLE=''; DRYRUN=0
 while [ $# -gt 0 ]; do
   case "$1" in
-    --role) ROLE="${2:-}"; shift 2 ;;
+    --role) if [ $# -ge 2 ]; then ROLE="$2"; shift 2; else ROLE=''; shift; fi ;;
     --role=*) ROLE="${1#--role=}"; shift ;;
     --dry-run|-n) DRYRUN=1; shift ;;
     -h|--help) sed -n '2,15p' "$0" 2>/dev/null; exit 0 ;;
@@ -61,13 +61,20 @@ RES_N=(); RES_S=(); RES_M=()
 add_result() { RES_N+=("$1"); RES_S+=("$2"); RES_M+=("${3:-}"); log "결과: $1 = $2 ${3:-}"; }
 
 # 대답은 항상 키보드(/dev/tty)에서 읽는다 — curl 로 받은 스크립트도 묻고 답할 수 있게
-read_tty() { local __v; IFS= read -r __v < /dev/tty || __v=''; printf '%s' "$__v"; }
+read_tty() {
+  local __v
+  if ! { IFS= read -r __v < /dev/tty; } 2>/dev/null; then
+    echo >&2; echo "  키보드 입력을 읽을 수 없어 멈춥니다. 터미널 앱에서 직접 실행해 주세요." >&2
+    exit 1
+  fi
+  printf '%s' "$__v"
+}
 
 ask_yn() {  # ask_yn "질문" y|n  → 예면 0
   local q="$1" def="$2" hint a
   if [ "$def" = y ]; then hint='Y/n'; else hint='y/N'; fi
   if [ "$DRYRUN" = 1 ]; then info "(물어봄) $q [$hint] — 미리보기에선 기본값 $([ "$def" = y ] && echo 예 || echo 아니오)"; [ "$def" = y ]; return; fi
-  printf '    %s [%s] ' "$q" "$hint"; a=$(read_tty); log "질문: $q → '$a'"
+  printf '    %s [%s] ' "$q" "$hint"; a=$(read_tty) || exit 1; log "질문: $q → '$a'"
   [ -z "$a" ] && { [ "$def" = y ]; return; }
   case "$a" in y|Y|yes|예|네|응|ㅛ|ㅇ) return 0 ;; *) return 1 ;; esac
 }
@@ -326,7 +333,7 @@ run() {
       [ -n "${PUBKEY:-}" ] || PUBKEY=$(cat "$HOME/.ssh/id_ed25519.pub" 2>/dev/null)
       [ -n "$PUBKEY" ] || { ERR='공개 키가 없습니다.'; return 1; }
       local os out
-      printf '    작업 PC 는 윈도우인가요, 맥인가요? (w = 윈도우 / m = 맥) '; os=$(read_tty)
+      printf '    작업 PC 는 윈도우인가요, 맥인가요? (w = 윈도우 / m = 맥) '; os=$(read_tty) || exit 1
       ssh_tips
       case "$os" in
         m|M|맥)
@@ -362,7 +369,7 @@ read_work_addr() {
   WORK_ASKED=1
   info '작업 PC 주소를 사용자이름@Tailscale주소 로 적어 주세요. 예) kim@100.101.102.103'
   while true; do
-    printf '    작업 PC 주소 (건너뛰려면 Enter) '; WORK_ADDR=$(read_tty)
+    printf '    작업 PC 주소 (건너뛰려면 Enter) '; WORK_ADDR=$(read_tty) || exit 1
     [ -z "$WORK_ADDR" ] && return 1
     printf '%s' "$WORK_ADDR" | grep -Eq '^[^@[:space:]]+@[A-Za-z0-9._-]+$' && return 0
     warn '모양이 맞지 않습니다. 예) kim@100.101.102.103'
@@ -457,7 +464,7 @@ if [ -z "$ROLE" ]; then
   say '    2. 작업 PC  — 항상 켜 두고 에이전트가 실제로 도는 Mac (맥미니 등)'
   say '    3. 조종 PC  — 원격으로 지시만 하는 Mac (노트북 등)'
   say '    4. 직접 고르기'
-  while true; do printf '  번호: '; n=$(read_tty); case "$n" in 1) ROLE='기본'; break ;; 2) ROLE='작업PC'; break ;; 3) ROLE='조종PC'; break ;; 4) ROLE='직접'; break ;; esac; done
+  while true; do printf '  번호: '; n=$(read_tty) || exit 1; case "$n" in 1) ROLE='기본'; break ;; 2) ROLE='작업PC'; break ;; 3) ROLE='조종PC'; break ;; 4) ROLE='직접'; break ;; esac; done
 fi
 log "역할: $ROLE"
 
@@ -494,7 +501,7 @@ done
 [ "$CLAUDE_SETTINGS" = 1 ] && say '   +  Claude Code 전역 설정 (bypass, 개발 서버 규칙) — 따로 묻고 기본값은 "아니오"'
 say ''
 if [ "$DRYRUN" = 0 ]; then
-  printf '  시작하려면 Enter, 그만두려면 n '; go=$(read_tty)
+  printf '  시작하려면 Enter, 그만두려면 n '; go=$(read_tty) || exit 1
   case "$go" in n|N|no|아니*) say '  그만둡니다.'; exit 0 ;; esac
 fi
 
