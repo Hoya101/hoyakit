@@ -1,0 +1,809 @@
+﻿<#
+  호야 설치기 (HoyaKit) — 윈도우 개발 도구 + Herdr 원격 작업 환경을 한 번에 설치한다.
+
+  실행
+    내 PC      : 실행.bat 더블클릭
+    다른 PC    : powershell -NoProfile -ExecutionPolicy Bypass -c "irm (주소)/install.ps1 -OutFile $env:TEMP\hoyakit.ps1; & $env:TEMP\hoyakit.ps1"
+  옵션
+    -Role 작업PC | 조종PC | 기본   메뉴 없이 바로 그 역할로 실행
+    -DryRun                       아무것도 설치·변경하지 않고 할 일만 보여 줌
+    -ExportKeyHelper 경로          키등록.ps1 을 그 경로로 저장만 하고 끝냄(개발용)
+
+  하지 않는 것: 되돌릴 수 없는 시스템 설정 변경, 비밀번호·토큰 입력받기/저장, 동의 없는 bypass 설정,
+               확인 없이 실행하는 바로가기, 외부로 정보 전송.
+  파일 인코딩: UTF-8 with BOM (윈도우 파워셸 5.1 한글 깨짐 방지)
+#>
+[CmdletBinding()]
+param(
+    [ValidateSet('', '작업PC', '조종PC', '기본')]
+    [string]$Role = '',
+    [switch]$DryRun,
+    [string]$ExportKeyHelper = ''
+)
+
+# ═══════════════════════════════════════════════════════════════
+#  ▼ 설치 목록 — winget ID 는 2026-12-20 에 winget show --id … --exact 로 확인함
+# ═══════════════════════════════════════════════════════════════
+$WingetIds = @{
+    git       = 'Git.Git'
+    node      = 'OpenJS.NodeJS.LTS'
+    gh        = 'GitHub.cli'
+    vscode    = 'Microsoft.VisualStudioCode'
+    python    = 'Python.Python.3.12'
+    tailscale = 'Tailscale.Tailscale'
+    codex     = 'OpenAI.Codex'
+}
+$VsCodeKoreanPack  = 'MS-CEINTL.vscode-language-pack-ko'
+$ClaudeInstallCmd  = 'irm https://claude.ai/install.ps1 | iex'                    # Claude Code 공식 설치 명령
+$HerdrInstallCmd   = 'irm https://releases.herdr.dev/app/install.ps1 | iex'       # herdr.dev/download 에서 확인
+$SupabaseRepo      = 'supabase/cli'                                               # GitHub 공식 배포 파일 + checksums.txt
+$FirewallRuleName  = 'Tailscale dev servers'
+$TailscaleRange    = '100.64.0.0/10'
+$ClaudeRuleTitle   = '## 개발 서버 실행 규칙'
+
+$KitHome  = Join-Path $env:LOCALAPPDATA 'HoyaKit'
+$KitBin   = Join-Path $KitHome 'bin'
+$LogDir   = Join-Path $KitHome 'logs'
+$KeyHelperPath = Join-Path $KitHome '키등록.ps1'
+
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}
+
+# ═══════════════════════════════════════════════════════════════
+#  키 등록 핵심 — 키등록.ps1 과 조종 PC 의 원격 등록이 같이 쓴다
+# ═══════════════════════════════════════════════════════════════
+$RegisterCore = @'
+function Add-HoyaKey([string]$Key) {
+    $Key = ($Key -replace '\s+', ' ').Trim().Trim('"').Trim("'")
+    if ($Key -notmatch '^(ssh-ed25519|ssh-rsa) [A-Za-z0-9+/=]+( .*)?$') { return 'BADKEY' }
+    $out = @()
+    $targets = @(
+        @{ Path = (Join-Path $env:ProgramData 'ssh\administrators_authorized_keys'); Admin = $true },
+        @{ Path = (Join-Path $env:USERPROFILE '.ssh\authorized_keys'); Admin = $false }
+    )
+    $body = ($Key -split ' ')[1]
+    foreach ($t in $targets) {
+        try {
+            $dir = Split-Path $t.Path
+            if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Force $dir | Out-Null }
+            $lines = @()
+            if (Test-Path $t.Path) { $lines = @(Get-Content -LiteralPath $t.Path -ErrorAction SilentlyContinue) }
+            if ($lines | Where-Object { $_ -like "*$body*" }) { $out += "SKIP|$($t.Path)" }
+            else {
+                $enc = New-Object System.Text.UTF8Encoding $false
+                $prefix = ''
+                if ((Test-Path $t.Path) -and (Get-Item $t.Path).Length -gt 0) {
+                    $raw = [IO.File]::ReadAllText($t.Path)
+                    if (-not $raw.EndsWith("`n")) { $prefix = "`r`n" }
+                }
+                [IO.File]::AppendAllText($t.Path, $prefix + $Key + "`r`n", $enc)
+                $out += "ADD|$($t.Path)"
+            }
+            if ($t.Admin) {
+                & icacls.exe $t.Path /inheritance:r /grant 'Administrators:F' /grant 'SYSTEM:F' | Out-Null
+                if ($LASTEXITCODE -ne 0) { $out += "ACLFAIL|$($t.Path)" } else { $out += "ACL|$($t.Path)" }
+            }
+        } catch { $out += "FAIL|$($t.Path)|$($_.Exception.Message)" }
+    }
+    return ($out -join ';')
+}
+'@
+
+$KeyHelperMain = @'
+# ─────────────────────────────────────────────────────────────
+#  키등록.ps1 — 작업 PC 에 다른 기기(휴대폰 Herdr 앱, 조종 PC)의 공개 키를 등록한다
+#  관리자 권한이 필요하다. 아니면 스스로 관리자 권한으로 다시 실행을 요청한다.
+#  만든 곳: 호야 설치기(install.ps1)
+# ─────────────────────────────────────────────────────────────
+$ErrorActionPreference = 'Stop'
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $isAdmin) {
+    Write-Host ''
+    Write-Host '  관리자 권한이 필요합니다. 곧 뜨는 확인 창에서 [예] 를 눌러 주세요.' -ForegroundColor Yellow
+    try {
+        Start-Process powershell.exe -Verb RunAs -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "' + $PSCommandPath + '"')
+    } catch {
+        Write-Host "  관리자 확인이 취소됐습니다: $($_.Exception.Message)" -ForegroundColor Red
+        Read-Host '  Enter 를 누르면 끝납니다' | Out-Null
+    }
+    return
+}
+
+Write-Host ''
+Write-Host '  ═══ SSH 공개 키 등록 ═══' -ForegroundColor Green
+Write-Host '  휴대폰 Herdr 앱이나 조종 PC 에서 보여 준 공개 키 한 줄을 붙여 넣으세요.'
+Write-Host '  (ssh-ed25519 또는 ssh-rsa 로 시작합니다. 따옴표는 붙이지 않아도 됩니다.)'
+Write-Host '  붙여 넣기: 마우스 오른쪽 클릭 또는 Ctrl+V'
+Write-Host ''
+while ($true) {
+    $k = Read-Host '  공개 키'
+    if (-not $k) { Write-Host '  아무것도 입력하지 않아 끝냅니다.'; break }
+    $r = Add-HoyaKey $k
+    if ($r -eq 'BADKEY') {
+        Write-Host '  공개 키 모양이 아닙니다. ssh-ed25519 또는 ssh-rsa 로 시작하는 한 줄 전체를 넣어 주세요.' -ForegroundColor Red
+        continue
+    }
+    foreach ($p in ($r -split ';')) {
+        $f = $p -split '\|'
+        switch ($f[0]) {
+            'ADD'     { Write-Host "  [등록] $($f[1])" -ForegroundColor Green }
+            'SKIP'    { Write-Host "  [이미 있음] $($f[1])" -ForegroundColor DarkGray }
+            'ACL'     { Write-Host "  [권한 정리] $($f[1])" -ForegroundColor Green }
+            'ACLFAIL' { Write-Host "  [권한 정리 실패] $($f[1])" -ForegroundColor Red }
+            'FAIL'    { Write-Host "  [실패] $($f[1]) — $($f[2])" -ForegroundColor Red }
+        }
+    }
+    Write-Host ''
+    Write-Host '  끝났습니다. 휴대폰이나 다른 PC 에서 다시 Connect 해 보세요.' -ForegroundColor Green
+    $more = Read-Host '  키를 하나 더 등록할까요? (y/n)'
+    if ($more -notmatch '^(y|yes|ㅛ|예|네|응)$') { break }
+}
+Read-Host '  Enter 를 누르면 끝납니다' | Out-Null
+'@
+
+$KeyHelperScript = $RegisterCore + "`r`n" + $KeyHelperMain
+
+if ($ExportKeyHelper) {
+    [IO.File]::WriteAllText($ExportKeyHelper, $KeyHelperScript, (New-Object System.Text.UTF8Encoding $true))
+    Write-Host "키등록.ps1 저장: $ExportKeyHelper"
+    return
+}
+
+# ═══════════════════════════════════════════════════════════════
+#  화면·기록 도우미
+# ═══════════════════════════════════════════════════════════════
+$Stamp   = Get-Date -Format 'yyyyMMdd_HHmmss'
+$LogFile = Join-Path $LogDir "설치_$Stamp.log"
+$Results = New-Object System.Collections.ArrayList
+$script:Answers = @{}
+
+function Write-Log([string]$Text) {
+    if ($DryRun) { return }
+    try {
+        if (-not (Test-Path $LogDir)) { New-Item -ItemType Directory -Force $LogDir | Out-Null }
+        [IO.File]::AppendAllText($LogFile, ("[{0}] {1}`r`n" -f (Get-Date -Format 'HH:mm:ss'), $Text), (New-Object System.Text.UTF8Encoding $false))
+    } catch {}
+}
+function Say([string]$Text, [string]$Color = 'White') { Write-Host $Text -ForegroundColor $Color; Write-Log $Text }
+function Say-Ok([string]$t)   { Say "    ✔ $t" 'Green' }
+function Say-Skip([string]$t) { Say "    → $t" 'DarkGray' }
+function Say-Warn([string]$t) { Say "    ! $t" 'Yellow' }
+function Say-Fail([string]$t) { Say "    ✖ $t" 'Red' }
+function Say-Info([string]$t) { Say "      $t" 'Gray' }
+
+function Add-Result([string]$Name, [string]$Status, [string]$Note = '') {
+    [void]$Results.Add([pscustomobject]@{ 항목 = $Name; 결과 = $Status; 내용 = $Note })
+    Write-Log "결과: $Name = $Status $Note"
+}
+
+function Ask-YesNo([string]$Question, [bool]$Default) {
+    $hint = if ($Default) { 'Y/n' } else { 'y/N' }
+    if ($DryRun) { Say-Info "(물어봄) $Question [$hint] — 미리보기에선 기본값 $(if($Default){'예'}else{'아니오'})"; return $Default }
+    $a = Read-Host "    $Question [$hint]"
+    Write-Log "질문: $Question → '$a'"
+    if ([string]::IsNullOrWhiteSpace($a)) { return $Default }
+    return ($a.Trim() -match '^(y|yes|ㅛ|예|네|응|ㅇ)$')
+}
+
+function Wait-Enter([string]$Text = '준비되면 Enter 를 누르세요') {
+    if ($DryRun) { return }
+    [void](Read-Host "    $Text")
+}
+
+function Update-SessionPath {
+    $m = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+    $u = [Environment]::GetEnvironmentVariable('Path', 'User')
+    $env:Path = (@($u, $m, $KitBin) | Where-Object { $_ }) -join ';'
+}
+
+function Add-UserPath([string]$Dir) {
+    $u = [Environment]::GetEnvironmentVariable('Path', 'User')
+    $parts = @(); if ($u) { $parts = $u -split ';' | Where-Object { $_ } }
+    if ($parts -notcontains $Dir) {
+        [Environment]::SetEnvironmentVariable('Path', ((@($parts) + $Dir) -join ';'), 'User')
+    }
+    Update-SessionPath
+}
+
+function Test-Cmd([string]$Name) { return [bool](Get-Command $Name -ErrorAction SilentlyContinue) }
+
+function Test-IsAdmin {
+    return ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+# 관리자 권한이 필요한 명령만 따로 실행한다. 결과 글은 임시 파일로 돌려받는다.
+function Invoke-Elevated([string]$Body) {
+    $tmp = Join-Path $env:TEMP ("hoyakit-admin-" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force $tmp | Out-Null
+    $ps1 = Join-Path $tmp 'step.ps1'
+    $out = Join-Path $tmp 'out.txt'
+    $wrapped = "`$ErrorActionPreference='Stop'`r`n`$__o='$out'`r`ntry {`r`n$Body`r`n} catch { [IO.File]::AppendAllText(`$__o, 'ERROR|' + `$_.Exception.Message + `"``r``n`") }`r`n"
+    [IO.File]::WriteAllText($ps1, $wrapped, (New-Object System.Text.UTF8Encoding $true))
+    try {
+        if (Test-IsAdmin) {
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $ps1 | Out-Null
+        } else {
+            Say-Info '관리자 확인 창이 뜨면 [예] 를 눌러 주세요.'
+            Start-Process powershell.exe -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "' + $ps1 + '"') | Out-Null
+        }
+        if (Test-Path $out) { return [IO.File]::ReadAllText($out) }
+        return ''
+    } catch {
+        return "ERROR|관리자 확인이 취소됐거나 실행하지 못했습니다: $($_.Exception.Message)"
+    } finally {
+        Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# 창 안을 클릭하면 실행이 멈추는 "빠른 편집" 을 설치하는 동안만 끈다.
+$script:OldConsoleMode = $null
+function Set-QuickEdit([bool]$On) {
+    if ($DryRun) { return }
+    try {
+        if (-not ('HoyaKit.Con' -as [type])) {
+            Add-Type -Namespace HoyaKit -Name Con -MemberDefinition @'
+[DllImport("kernel32.dll")] public static extern System.IntPtr GetStdHandle(int h);
+[DllImport("kernel32.dll")] public static extern bool GetConsoleMode(System.IntPtr h, out uint m);
+[DllImport("kernel32.dll")] public static extern bool SetConsoleMode(System.IntPtr h, uint m);
+'@
+        }
+        $h = [HoyaKit.Con]::GetStdHandle(-10)
+        $m = [uint32]0
+        if (-not [HoyaKit.Con]::GetConsoleMode($h, [ref]$m)) { return }
+        if (-not $On) { $script:OldConsoleMode = $m; [void][HoyaKit.Con]::SetConsoleMode($h, (($m -band (-bnot [uint32]0x40)) -bor [uint32]0x80)) }
+        elseif ($null -ne $script:OldConsoleMode) { [void][HoyaKit.Con]::SetConsoleMode($h, $script:OldConsoleMode) }
+    } catch {}
+}
+
+function Show-PasswordTips {
+    Say ''
+    Say '    ┌ 비밀번호 입력 전에 꼭 읽어 주세요 ─────────────────────' 'Yellow'
+    Say '    │ · 비밀번호를 쳐도 화면에 아무것도 안 보이는 게 정상입니다.' 'Yellow'
+    Say '    │ · 2분 안에 입력하고 Enter. 늦으면 접속이 끊깁니다.' 'Yellow'
+    Say '    │ · 한/영 키가 영어인지, 숫자패드를 쓰면 Num Lock 이 켜졌는지 확인하세요.' 'Yellow'
+    Say '    │ · 처음 접속이면 "yes/no" 를 물을 수 있습니다. 그때는 yes 를 칩니다.' 'Yellow'
+    Say '    └─────────────────────────────────────────────' 'Yellow'
+}
+
+# ═══════════════════════════════════════════════════════════════
+#  설치 동작
+# ═══════════════════════════════════════════════════════════════
+function Test-WingetInstalled([string]$Id) {
+    if (-not (Test-Cmd 'winget')) { return $false }
+    & winget list --id $Id --exact --accept-source-agreements --disable-interactivity *> $null
+    return ($LASTEXITCODE -eq 0)
+}
+
+function Install-Winget([string]$Id) {
+    if (-not (Test-Cmd 'winget')) { throw 'winget 이 없습니다. Microsoft Store 에서 "앱 설치 관리자(App Installer)" 를 설치한 뒤 다시 실행하세요.' }
+    Say-Info "winget install $Id (몇 분 걸릴 수 있어요. 설치 프로그램이 관리자 확인 창을 띄우면 [예])"
+    & winget install --id $Id --exact --silent --accept-package-agreements --accept-source-agreements --disable-interactivity | Out-Host
+    $code = $LASTEXITCODE
+    Update-SessionPath
+    if ($code -eq 0) { return 'OK' }
+    if ($code -eq -1978335189 -or $code -eq -1978335135) { return 'ALREADY' }   # 이미 설치됨 / 업데이트 없음
+    throw "winget 설치가 오류로 끝났습니다 (코드 $code)"
+}
+
+function Get-Sha256([string]$Path) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $fs = [IO.File]::OpenRead($Path)
+    try { return (($sha.ComputeHash($fs) | ForEach-Object { $_.ToString('x2') }) -join '') } finally { $fs.Dispose(); $sha.Dispose() }
+}
+
+function Install-SupabaseCli {
+    $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$SupabaseRepo/releases/latest" -UseBasicParsing -Headers @{ 'User-Agent' = 'HoyaKit' }
+    $tag = $rel.tag_name; $ver = $tag.TrimStart('v')
+    $zipName = "supabase_${ver}_windows_amd64.zip"
+    $base = "https://github.com/$SupabaseRepo/releases/download/$tag"
+    $tmp = Join-Path $env:TEMP ('hoyakit-supabase-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force $tmp | Out-Null
+    try {
+        Say-Info "Supabase CLI $ver 공식 배포 파일 내려받는 중…"
+        $zip = Join-Path $tmp $zipName
+        Invoke-WebRequest -Uri "$base/$zipName" -OutFile $zip -UseBasicParsing
+        $sums = (Invoke-WebRequest -Uri "$base/checksums.txt" -UseBasicParsing).Content
+        if ($sums -is [byte[]]) { $sums = [Text.Encoding]::UTF8.GetString($sums) }
+        $line = ($sums -split "`n") | Where-Object { $_ -match ([regex]::Escape($zipName) + '\s*$') } | Select-Object -First 1
+        if (-not $line) { throw 'checksums.txt 에서 지문 값을 찾지 못했습니다.' }
+        $want = ($line.Trim() -split '\s+')[0].ToLower()
+        $got = Get-Sha256 $zip
+        if ($want -ne $got) { throw "파일 지문(SHA-256)이 맞지 않습니다. 받은 파일이 깨졌을 수 있어 설치를 멈춥니다." }
+        Say-Ok '파일 지문(SHA-256) 확인 완료'
+        $x = Join-Path $tmp 'x'
+        Expand-Archive -LiteralPath $zip -DestinationPath $x -Force
+        if (-not (Test-Path $KitBin)) { New-Item -ItemType Directory -Force $KitBin | Out-Null }
+        $exes = @(Get-ChildItem $x -Recurse -Filter 'supabase*.exe')
+        if (-not $exes) { throw '압축 안에서 supabase.exe 를 찾지 못했습니다.' }
+        foreach ($e in $exes) { Copy-Item $e.FullName $KitBin -Force }     # supabase.exe 와 보조 파일은 같은 폴더에 둔다
+        Add-UserPath $KitBin
+        return $ver
+    } finally { Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+function Invoke-ChildPs([string]$Command) {
+    # 새 창과 같은 조건(새 PATH)으로 확인하려고 별도 파워셸에서 실행한다
+    Update-SessionPath
+    $o = & powershell.exe -NoProfile -ExecutionPolicy Bypass -Command $Command 2>&1 | Out-String
+    return @{ Code = $LASTEXITCODE; Out = $o.Trim() }
+}
+
+function Get-TailscaleIp {
+    $ts = Get-Command tailscale -ErrorAction SilentlyContinue
+    if (-not $ts) {
+        $p = Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'
+        if (Test-Path $p) { $ts = $p } else { return $null }
+    } else { $ts = $ts.Source }
+    try {
+        $ip = (& $ts ip -4 2>$null | Select-Object -First 1)
+        if ($LASTEXITCODE -eq 0 -and $ip -match '^100\.') { return $ip.Trim() }
+    } catch {}
+    return $null
+}
+
+# ═══════════════════════════════════════════════════════════════
+#  단계 목록 — Key, Name, Desc, Admin, Optional(기본값), Check(이미 있음), Run
+# ═══════════════════════════════════════════════════════════════
+$Catalog = [ordered]@{}
+function Add-Step([hashtable]$s) { $Catalog[$s.Key] = $s }
+
+Add-Step @{ Key = 'git'; Name = 'Git'; Desc = "winget $($WingetIds.git) — 코드 기록 도구 (Claude Code 가 쓰는 Git Bash 포함)"
+    Check = { (Test-Cmd 'git') -or (Test-WingetInstalled $WingetIds.git) }
+    Run = { Install-Winget $WingetIds.git; if (-not (Test-Cmd 'git')) { throw 'Git 을 설치했지만 git 명령을 찾지 못했습니다.' }; 'OK' } }
+
+Add-Step @{ Key = 'node'; Name = 'Node.js LTS'; Desc = "winget $($WingetIds.node) — 웹 프로그램 실행 도구 (npm 포함)"
+    Check = { (Test-Cmd 'node') -or (Test-WingetInstalled $WingetIds.node) }
+    Run = { Install-Winget $WingetIds.node } }
+
+Add-Step @{ Key = 'gh'; Name = 'GitHub CLI'; Desc = "winget $($WingetIds.gh) — 명령어로 GitHub 저장소 다루기"
+    Check = { (Test-Cmd 'gh') -or (Test-WingetInstalled $WingetIds.gh) }
+    Run = { Install-Winget $WingetIds.gh } }
+
+Add-Step @{ Key = 'vscode'; Name = 'VS Code + 한국어 팩'; Desc = "winget $($WingetIds.vscode) + 확장 $VsCodeKoreanPack"
+    Check = { $false }    # 한국어 팩까지 확인해야 해서 Run 안에서 나눠 확인
+    Run = {
+        $r = 'OK'
+        if ((Test-Cmd 'code') -or (Test-WingetInstalled $WingetIds.vscode)) { Say-Skip 'VS Code 는 이미 있습니다.'; $r = 'ALREADY' }
+        else { $r = Install-Winget $WingetIds.vscode }
+        Update-SessionPath
+        $code = Get-Command code -ErrorAction SilentlyContinue
+        if (-not $code) {
+            $c = Join-Path $env:LOCALAPPDATA 'Programs\Microsoft VS Code\bin\code.cmd'
+            if (Test-Path $c) { $code = $c } else { $code = $null }
+        } else { $code = $code.Source }
+        if (-not $code) { Say-Warn 'code 명령을 찾지 못해 한국어 팩은 건너뜁니다. VS Code 를 한 번 연 뒤 다시 실행하세요.'; return $r }
+        $ext = (& $code --list-extensions 2>$null) -join "`n"
+        if ($ext -match [regex]::Escape($VsCodeKoreanPack)) { Say-Skip '한국어 팩도 이미 있습니다.' }
+        else { & $code --install-extension $VsCodeKoreanPack --force | Out-Null; Say-Ok '한국어 팩 설치 (VS Code 를 다시 열면 한글 메뉴)'; if ($r -eq 'ALREADY') { $r = 'OK' } }
+        $r
+    } }
+
+Add-Step @{ Key = 'python'; Name = 'Python 3.12'; Optional = $true; Default = $true; Desc = "winget $($WingetIds.python)"
+    Check = { Test-WingetInstalled $WingetIds.python }
+    Run = { Install-Winget $WingetIds.python } }
+
+Add-Step @{ Key = 'vercel'; Name = 'Vercel CLI'; Optional = $true; Default = $true; Desc = 'npm i -g vercel — 웹사이트 배포 도구 (Node.js 필요)'
+    Check = { Test-Cmd 'vercel' }
+    Run = {
+        Update-SessionPath
+        if (-not (Test-Cmd 'npm')) { throw 'npm 이 없습니다. Node.js 를 먼저 설치하세요.' }
+        & npm.cmd install -g vercel | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw "npm 설치가 오류로 끝났습니다 (코드 $LASTEXITCODE)" }
+        Update-SessionPath; 'OK'
+    } }
+
+Add-Step @{ Key = 'supabase'; Name = 'Supabase CLI'; Optional = $true; Default = $true; Desc = "GitHub $SupabaseRepo 공식 배포 zip + 지문(SHA-256) 확인 → $KitBin"
+    Check = { Test-Cmd 'supabase' }
+    Run = { $v = Install-SupabaseCli; Say-Ok "Supabase CLI $v → $KitBin"; 'OK' } }
+
+Add-Step @{ Key = 'claude'; Name = 'Claude Code'; Desc = "공식 설치 명령: $ClaudeInstallCmd"
+    Check = { (Test-Cmd 'claude') -or (Test-Path (Join-Path $env:USERPROFILE '.local\bin\claude.exe')) }
+    Run = {
+        $r = Invoke-ChildPs $ClaudeInstallCmd
+        Write-Log $r.Out
+        Add-UserPath (Join-Path $env:USERPROFILE '.local\bin')
+        $v = Invoke-ChildPs 'claude --version'
+        if ($v.Code -ne 0) { throw "설치 후 claude --version 이 실행되지 않습니다. 새 창에서 다시 확인하세요. $($v.Out)" }
+        Say-Ok "claude --version → $($v.Out)"; 'OK'
+    } }
+
+Add-Step @{ Key = 'codex'; Name = 'Codex'; Optional = $true; Default = $false; Desc = "winget $($WingetIds.codex) (OpenAI 공식) — 확인 없이 실행하는 설정은 하지 않음"
+    Check = { (Test-Cmd 'codex') -or (Test-WingetInstalled $WingetIds.codex) }
+    Run = { Install-Winget $WingetIds.codex } }
+
+Add-Step @{ Key = 'herdr'; Name = 'Herdr'; Desc = "공식 설치 명령: $HerdrInstallCmd (관리자 필요 없음)"
+    Check = { Test-Path (Join-Path $env:LOCALAPPDATA 'Programs\herdr-app\herdr-app.exe') }
+    Run = {
+        $r = Invoke-ChildPs $HerdrInstallCmd
+        Write-Log $r.Out
+        Update-SessionPath
+        $app = Join-Path $env:LOCALAPPDATA 'Programs\herdr-app\herdr-app.exe'
+        if (-not (Test-Path $app)) { throw "herdr-app.exe 가 생기지 않았습니다. $($r.Out)" }
+        $lnk = Join-Path ([Environment]::GetFolderPath('Programs')) 'Herdr.lnk'
+        if (Test-Path $lnk) { Say-Ok '시작 메뉴에 Herdr 가 있습니다.' } else { Say-Warn '시작 메뉴 바로가기를 찾지 못했습니다. 실행은 herdr-app 으로 할 수 있어요.' }
+        $h = Invoke-ChildPs 'hc --help'
+        if ($h.Code -eq 0) { Say-Ok 'hc --help 실행 확인' } else { Say-Warn 'hc --help 가 아직 실행되지 않습니다. 창을 새로 연 뒤 다시 확인하세요.' }
+        'OK'
+    } }
+
+Add-Step @{ Key = 'sleep'; Name = '절전 끄기 (전원 연결 시)'; Ask = '작업 PC 가 잠들면 에이전트가 멈춥니다. 전원 연결 상태의 절전을 끌까요? (화면 끄기는 그대로)'; Default = $true
+    Desc = 'powercfg /change standby-timeout-ac 0'
+    Check = { $false }
+    Run = { & powercfg.exe /change standby-timeout-ac 0; if ($LASTEXITCODE -ne 0) { throw "powercfg 오류 (코드 $LASTEXITCODE)" }; 'OK' } }
+
+Add-Step @{ Key = 'sshd'; Name = 'OpenSSH 서버'; Admin = $true; Ask = '다른 기기가 이 PC 에 SSH 로 접속할 수 있게 OpenSSH 서버를 설치하고 자동 시작으로 둘까요?'; Default = $true
+    Desc = 'Add-WindowsCapability OpenSSH.Server → Start-Service sshd → 자동 시작'
+    Check = { $s = Get-Service sshd -ErrorAction SilentlyContinue; [bool]($s -and $s.Status -eq 'Running' -and $s.StartType -eq 'Automatic') }
+    Run = {
+        $body = @'
+$cap = Get-WindowsCapability -Online -Name 'OpenSSH.Server*' | Select-Object -First 1
+if ($cap.State -ne 'Installed') { Add-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0' | Out-Null }
+Start-Service sshd
+Set-Service sshd -StartupType Automatic
+[IO.File]::AppendAllText($__o, 'STATUS|' + (Get-Service sshd).Status + "`r`n")
+'@
+        $o = Invoke-Elevated $body
+        Write-Log $o
+        if ($o -match 'ERROR\|(.+)') { throw $Matches[1].Trim() }
+        $s = Get-Service sshd -ErrorAction SilentlyContinue
+        if (-not $s -or $s.Status -ne 'Running') { throw 'sshd 가 Running 상태가 아닙니다.' }
+        Say-Ok 'Get-Service sshd → Running'; 'OK'
+    } }
+
+Add-Step @{ Key = 'password'; Name = '윈도우 계정 비밀번호 확인'; Desc = '비밀번호 없는 계정은 SSH 접속이 막힘 → 안내만 (비밀번호는 받지 않음)'
+    Check = { $false }
+    Run = {
+        Say-Info '비밀번호가 없는 윈도우 계정은 SSH 로 접속할 수 없습니다.'
+        Say-Info '(PIN 이나 얼굴 인식만 쓰고 있어도, 마이크로소프트 계정이면 그 계정 비밀번호를 씁니다.)'
+        if (Ask-YesNo '이 계정에 로그인 비밀번호가 있나요?' $true) { return 'OK' }
+        Say-Warn '설정 → 계정 → 로그인 옵션 → 비밀번호 → 추가 에서 비밀번호를 만들어 주세요.'
+        Say-Info '이 설치기는 비밀번호를 받거나 저장하지 않습니다.'
+        'GUIDE'
+    } }
+
+Add-Step @{ Key = 'tailscale'; Name = 'Tailscale'; Desc = "winget $($WingetIds.tailscale) — 집·회사·휴대폰을 하나의 사설망으로 연결"
+    Check = { (Test-Cmd 'tailscale') -or (Test-Path (Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe')) }
+    Run = { Install-Winget $WingetIds.tailscale } }
+
+Add-Step @{ Key = 'tslogin'; Name = 'Tailscale 로그인 + 100.x 주소'; Desc = '트레이 아이콘 → Log in 안내 → tailscale ip -4'
+    Check = { $false }
+    Run = {
+        $ip = Get-TailscaleIp
+        if (-not $ip) {
+            Say-Info '화면 오른쪽 아래 트레이(^)의 Tailscale 아이콘 → Log in 을 눌러 로그인하세요.'
+            Say-Info '모든 기기(작업 PC·조종 PC·휴대폰)에서 같은 계정으로 로그인해야 합니다.'
+            Wait-Enter '로그인을 마쳤으면 Enter (건너뛰려면 그냥 Enter)'
+            $ip = Get-TailscaleIp
+        }
+        if ($ip) { $script:Answers.TailscaleIp = $ip; Say-Ok "이 PC 의 Tailscale 주소: $ip  ← 메모해 두세요"; return 'OK' }
+        Say-Warn '아직 주소를 못 받았습니다. 로그인한 뒤 새 창에서 tailscale ip -4 로 확인하세요.'
+        'GUIDE'
+    } }
+
+Add-Step @{ Key = 'firewall'; Name = 'Tailscale 기기에만 개발 서버 열기'; Admin = $true; Optional = $true; Default = $true
+    Desc = "방화벽 규칙 '$FirewallRuleName' (들어오는 연결, $TailscaleRange 에서만 허용)"
+    Check = { [bool](Get-NetFirewallRule -DisplayName $FirewallRuleName -ErrorAction SilentlyContinue) }
+    Run = {
+        $body = "New-NetFirewallRule -DisplayName '$FirewallRuleName' -Direction Inbound -RemoteAddress '$TailscaleRange' -Action Allow | Out-Null"
+        $o = Invoke-Elevated $body
+        Write-Log $o
+        if ($o -match 'ERROR\|(.+)') { throw $Matches[1].Trim() }
+        if (-not (Get-NetFirewallRule -DisplayName $FirewallRuleName -ErrorAction SilentlyContinue)) { throw '규칙이 만들어지지 않았습니다.' }
+        'OK'
+    } }
+
+Add-Step @{ Key = 'keyhelper'; Name = '키 등록 도우미 만들기'; Desc = "$KeyHelperPath + 바탕화면 바로가기 [SSH 키 등록]"
+    Check = { $false }
+    Run = {
+        if (-not (Test-Path $KitHome)) { New-Item -ItemType Directory -Force $KitHome | Out-Null }
+        [IO.File]::WriteAllText($KeyHelperPath, $KeyHelperScript, (New-Object System.Text.UTF8Encoding $true))
+        $desk = [Environment]::GetFolderPath('Desktop')
+        $sh = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $desk 'SSH 키 등록.lnk'))
+        $sh.TargetPath = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $sh.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $KeyHelperPath + '"'
+        $sh.WorkingDirectory = $env:USERPROFILE
+        $sh.Description = '호야 설치기 — 다른 기기의 SSH 공개 키 등록 (관리자)'
+        $sh.Save()
+        Say-Ok '바탕화면에 [SSH 키 등록] 바로가기를 만들었습니다.'
+        'OK'
+    } }
+
+Add-Step @{ Key = 'sshkey'; Name = 'SSH 키 만들기'; Desc = '~\.ssh\id_ed25519 가 없을 때만 ssh-keygen (비밀문구 없음 → Herdr 자동 접속용)'
+    Check = { Test-Path (Join-Path $env:USERPROFILE '.ssh\id_ed25519') }
+    Run = {
+        if (-not (Test-Cmd 'ssh-keygen')) { throw 'ssh-keygen 이 없습니다. 설정 → 앱 → 선택적 기능 → OpenSSH 클라이언트 를 추가하세요.' }
+        $dir = Join-Path $env:USERPROFILE '.ssh'
+        if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Force $dir | Out-Null }
+        $key = Join-Path $dir 'id_ed25519'
+        # 빈 비밀문구: 파워셸 5.1 은 빈 인자를 버려서 '""' 로, 7.3 이상은 '' 로 넘겨야 한다
+        $empty = if ($PSVersionTable.PSVersion -ge [version]'7.3') { '' } else { '""' }
+        & ssh-keygen.exe -t ed25519 -N $empty -f $key -C "$env:USERNAME@$env:COMPUTERNAME" -q
+        if (-not (Test-Path "$key.pub")) { throw 'SSH 키가 만들어지지 않았습니다.' }
+        'OK'
+    } }
+
+Add-Step @{ Key = 'pubkey'; Name = '공개 키 보여주기 + 복사'; Desc = 'id_ed25519.pub 내용을 화면에 보여 주고 클립보드에 복사'
+    Check = { $false }
+    Run = {
+        $pub = Join-Path $env:USERPROFILE '.ssh\id_ed25519.pub'
+        if (-not (Test-Path $pub)) { throw '공개 키 파일이 없습니다.' }
+        $k = (Get-Content -LiteralPath $pub -Raw).Trim()
+        $script:Answers.PubKey = $k
+        Say ''; Say "    $k" 'Cyan'; Say ''
+        try { Set-Clipboard -Value $k; Say-Ok '클립보드에 복사했습니다. 작업 PC 의 [SSH 키 등록] 에 붙여 넣어도 됩니다.' } catch { Say-Warn '클립보드 복사는 실패했습니다. 위 줄을 직접 복사하세요.' }
+        'OK'
+    } }
+
+Add-Step @{ Key = 'remotekey'; Name = '작업 PC 에 키 자동 등록'; Optional = $true; Default = $true
+    Desc = '작업 PC 주소(사용자@100.x.x.x) 입력 → 비밀번호 로그인 한 번으로 두 곳에 등록'
+    Check = { $false }
+    Run = {
+        $addr = Read-WorkAddress
+        if (-not $addr) { return 'SKIP' }
+        $k = $script:Answers.PubKey
+        if (-not $k) { $k = (Get-Content (Join-Path $env:USERPROFILE '.ssh\id_ed25519.pub') -Raw).Trim() }
+        $remote = $RegisterCore + "`r`n" + "Write-Output ('HOYA:' + (Add-HoyaKey '" + ($k -replace "'", "''") + "'))"
+        $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($remote))
+        Show-PasswordTips
+        Say-Info "$addr 에 접속합니다. 작업 PC 의 윈도우 비밀번호를 입력하세요."
+        $o = & ssh.exe -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 $addr "powershell -NoProfile -NonInteractive -EncodedCommand $enc" 2>&1 | Out-String
+        Write-Log $o
+        if ($o -notmatch 'HOYA:(\S+)') { throw "등록 결과를 받지 못했습니다. 주소·비밀번호·작업 PC 의 sshd 를 확인하세요. $($o.Trim())" }
+        $res = $Matches[1]
+        foreach ($p in ($res -split ';')) {
+            $f = $p -split '\|'
+            switch ($f[0]) { 'ADD' { Say-Ok "등록: $($f[1])" } 'SKIP' { Say-Skip "이미 있음: $($f[1])" } 'ACL' { Say-Ok "권한 정리: $($f[1])" } default { Say-Warn ($f -join ' ') } }
+        }
+        if ($res -match 'FAIL\|.*ProgramData') { Say-Warn '관리자 계정용 파일 등록이 실패했습니다. 작업 PC 에서 [SSH 키 등록] 바로가기로 직접 등록하세요.' }
+        'OK'
+    } }
+
+Add-Step @{ Key = 'sshtest'; Name = '비밀번호 없이 접속 테스트'; Desc = 'ssh -o BatchMode=yes 사용자@주소 "echo ok"'
+    Check = { $false }
+    Run = {
+        $addr = Read-WorkAddress
+        if (-not $addr) { return 'SKIP' }
+        $o = & ssh.exe -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 $addr 'echo ok' 2>&1 | Out-String
+        Write-Log $o
+        if ($o -match '(?m)^ok\s*$') { Say-Ok '비밀번호 없이 접속됩니다.'; return 'OK' }
+        throw "비밀번호 없이 접속되지 않습니다: $($o.Trim())"
+    } }
+
+function Read-WorkAddress {
+    if ($script:Answers.ContainsKey('WorkAddr')) { return $script:Answers.WorkAddr }
+    if ($DryRun) { Say-Info '(물어봄) 작업 PC 주소 예) kim@100.101.102.103'; $script:Answers.WorkAddr = 'user@100.x.x.x'; return $script:Answers.WorkAddr }
+    Say-Info '작업 PC 주소를 사용자이름@Tailscale주소 로 적어 주세요. 예) kim@100.101.102.103'
+    Say-Info '(작업 PC 에서 설치기가 보여 준 100.x 주소, 사용자 이름은 그 PC 의 윈도우 계정 이름)'
+    while ($true) {
+        $a = (Read-Host '    작업 PC 주소 (건너뛰려면 Enter)').Trim()
+        if (-not $a) { $script:Answers.WorkAddr = $null; return $null }
+        if ($a -match '^[^@\s]+@[\w\.\-]+$') { $script:Answers.WorkAddr = $a; return $a }
+        Say-Warn '모양이 맞지 않습니다. 예) kim@100.101.102.103'
+    }
+}
+
+# ═══════════════════════════════════════════════════════════════
+#  Claude Code 전역 설정 (선택, 기본값 꺼짐)
+# ═══════════════════════════════════════════════════════════════
+function Set-ClaudeBypass {
+    $dir = Join-Path $env:USERPROFILE '.claude'
+    $f = Join-Path $dir 'settings.json'
+    Say ''
+    Say '    ┌ 주의: bypass 모드 ─────────────────────────────' 'Red'
+    Say '    │ bypass 는 확인 없이 파일 수정·명령 실행을 합니다.' 'Red'
+    Say '    │ 원격(회사·휴대폰)에서 지시할 때도 그대로 실행됩니다.' 'Red'
+    Say '    │ 실수한 지시도 묻지 않고 실행되니, 중요한 폴더는 백업해 두세요.' 'Red'
+    Say '    └─────────────────────────────────────────────' 'Red'
+    if (-not (Ask-YesNo 'Claude Code 를 항상 bypass 모드로 시작하게 할까요?' $false)) { Add-Result 'Claude bypass 기본값' '건너뜀' '선택 안 함'; return }
+    if ($DryRun) { Add-Result 'Claude bypass 기본값' '미리보기' "$f 에 permissions.defaultMode 추가"; return }
+    try {
+        if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Force $dir | Out-Null }
+        $obj = New-Object psobject
+        if (Test-Path $f) {
+            $raw = [IO.File]::ReadAllText($f)
+            if ($raw.Trim()) { $obj = $raw | ConvertFrom-Json }     # 형식이 틀리면 여기서 멈추고 파일은 건드리지 않는다
+            $bak = "$f.backup"
+            if (Test-Path $bak) { $bak = "$f.backup_$Stamp" }
+            Copy-Item $f $bak
+            Say-Ok "백업: $bak"
+        }
+        if (-not ($obj.PSObject.Properties.Name -contains 'permissions')) { $obj | Add-Member -NotePropertyName permissions -NotePropertyValue (New-Object psobject) }
+        if ($obj.permissions.PSObject.Properties.Name -contains 'defaultMode') { $obj.permissions.defaultMode = 'bypassPermissions' }
+        else { $obj.permissions | Add-Member -NotePropertyName defaultMode -NotePropertyValue 'bypassPermissions' }
+        [IO.File]::WriteAllText($f, ($obj | ConvertTo-Json -Depth 50), (New-Object System.Text.UTF8Encoding $false))
+        Say-Ok "적용: $f"
+        Say-Info '되돌리기: settings.json 에서 "defaultMode": "bypassPermissions" 줄을 지우거나,'
+        Say-Info "          백업으로 덮어쓰기 → Copy-Item '$f.backup' '$f' -Force"
+        Say-Info '이미 열려 있던 Claude 창은 /exit 후 claude --resume 으로 다시 열어야 적용됩니다.'
+        Add-Result 'Claude bypass 기본값' '설치됨' 'settings.json 백업 후 추가'
+    } catch { Say-Fail $_.Exception.Message; Add-Result 'Claude bypass 기본값' '실패' $_.Exception.Message }
+}
+
+function Add-ClaudeDevRule {
+    $f = Join-Path $env:USERPROFILE '.claude\CLAUDE.md'
+    $ip = $script:Answers.TailscaleIp
+    if (-not $ip -and -not $DryRun) { $ip = Get-TailscaleIp }
+    if (-not $ip -and -not $DryRun) { Add-Result '개발 서버 원격 확인 규칙' '건너뜀' 'Tailscale 주소 없음'; return }
+    if (-not $ip) { $ip = '100.x.x.x' }
+    Say-Info '개발 서버를 0.0.0.0 으로 띄우고, 브라우저 대신 Tailscale 주소만 알려 주는 규칙을 CLAUDE.md 에 넣습니다.'
+    if (-not (Ask-YesNo "개발 서버 원격 확인 규칙을 넣을까요? (주소 $ip)" $false)) { Add-Result '개발 서버 원격 확인 규칙' '건너뜀' '선택 안 함'; return }
+    if ($DryRun) { Add-Result '개발 서버 원격 확인 규칙' '미리보기' "$f 끝에 추가"; return }
+    try {
+        $enc = New-Object System.Text.UTF8Encoding $false
+        $old = ''
+        if (Test-Path $f) { $old = [IO.File]::ReadAllText($f) } else { New-Item -ItemType Directory -Force (Split-Path $f) | Out-Null }
+        if ($old -match [regex]::Escape($ClaudeRuleTitle)) { Say-Skip '이미 같은 제목이 있습니다.'; Add-Result '개발 서버 원격 확인 규칙' '이미 있음' ''; return }
+        $block = @(
+            '', $ClaudeRuleTitle,
+            '- 개발 서버는 항상 0.0.0.0 으로 띄운다 (Next: -H 0.0.0.0 / Vite: --host)',
+            "- 서버를 띄우면 브라우저를 열지 말고 http://${ip}:포트 주소만 알려준다", ''
+        ) -join "`r`n"
+        if ($old -and -not $old.EndsWith("`n")) { $block = "`r`n" + $block }
+        [IO.File]::AppendAllText($f, $block, $enc)
+        Say-Ok "추가: $f"
+        Add-Result '개발 서버 원격 확인 규칙' '설치됨' $ip
+    } catch { Say-Fail $_.Exception.Message; Add-Result '개발 서버 원격 확인 규칙' '실패' $_.Exception.Message }
+}
+
+# ═══════════════════════════════════════════════════════════════
+#  역할별 순서
+# ═══════════════════════════════════════════════════════════════
+$BasicKeys = @('git', 'node', 'gh', 'vscode', 'python', 'vercel', 'supabase', 'claude', 'codex')
+$Roles = [ordered]@{
+    '기본'   = @{ Title = '기본 개발 도구만'; Steps = $BasicKeys; ClaudeSettings = $false }
+    '작업PC' = @{ Title = '작업 PC (항상 켜 두고 에이전트가 실제로 도는 PC)'; ClaudeSettings = $true
+                  Steps = $BasicKeys + @('herdr', 'sleep', 'sshd', 'password', 'tailscale', 'tslogin', 'firewall', 'keyhelper') }
+    '조종PC' = @{ Title = '조종 PC (원격으로 지시만 하는 PC)'; ClaudeSettings = $false
+                  Steps = @('git', 'vscode', 'claude', 'tailscale', 'tslogin', 'herdr', 'sshkey', 'pubkey', 'remotekey', 'sshtest') }
+}
+
+# ═══════════════════════════════════════════════════════════════
+#  시작
+# ═══════════════════════════════════════════════════════════════
+try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}
+try { $Host.UI.RawUI.WindowTitle = '호야 설치기' } catch {}
+try { Clear-Host } catch {}
+Say ''
+Say '  ╔══════════════════════════════════════════════╗' 'Green'
+Say '  ║   호야 설치기 — 개발 도구 + Herdr 원격 작업 환경   ║' 'Green'
+Say '  ╚══════════════════════════════════════════════╝' 'Green'
+if ($DryRun) { Say '  [미리보기 모드] 아무것도 설치하거나 바꾸지 않고, 할 일만 보여 줍니다.' 'Cyan' }
+Say ''
+Say '  · 실행 중에는 창 안을 클릭하지 마세요. 멈춘 것 같으면 Esc 를 누르세요.' 'Yellow'
+Say '  · 설치 프로그램이 관리자 확인 창(예/아니요)을 띄우면 [예] 를 눌러 주세요.' 'Yellow'
+Say '  · 이미 설치된 건 건너뛰니 여러 번 실행해도 괜찮습니다.' 'Gray'
+if (-not $DryRun) { Say "  · 기록: $LogFile" 'Gray' }
+Say ''
+
+if ([Environment]::Is64BitOperatingSystem -eq $false) { Say-Fail '64비트 윈도우에서만 동작합니다.'; return }
+
+# 역할 고르기
+$selected = @()
+$roleInfo = $null
+$RoleKey = $Role
+if (-not $RoleKey) {
+    Say '  이 PC 의 역할을 골라 주세요.' 'White'
+    Say '    1. 기본 개발 도구만'
+    Say '    2. 작업 PC  — 집 PC 처럼 항상 켜 두고 에이전트가 실제로 도는 PC'
+    Say '    3. 조종 PC  — 회사 PC·노트북처럼 원격으로 지시만 하는 PC'
+    Say '    4. 직접 고르기'
+    do { $n = (Read-Host '  번호').Trim() } while ($n -notmatch '^[1-4]$')
+    $RoleKey = @{ '1' = '기본'; '2' = '작업PC'; '3' = '조종PC'; '4' = '직접' }[$n]
+}
+Write-Log "역할: $RoleKey"
+
+if ($RoleKey -eq '직접') {
+    $roleInfo = @{ Title = '직접 고르기'; ClaudeSettings = $true }
+    Say ''; Say '  설치할 항목마다 y/n 을 눌러 주세요.' 'White'
+    foreach ($k in $Catalog.Keys) {
+        $s = $Catalog[$k]
+        $def = $true; if ($s.ContainsKey('Default')) { $def = [bool]$s.Default }
+        if (Ask-YesNo "$($s.Name) — $($s.Desc)" $def) { $selected += $k }
+    }
+} else {
+    $roleInfo = $Roles[$RoleKey]
+    foreach ($k in $roleInfo.Steps) {
+        $s = $Catalog[$k]
+        if ($s.Optional) {
+            if ($DryRun) { $selected += $k; continue }   # 미리보기에선 단계 안에서 "(물어봄)" 으로 보여 줌
+            $def = [bool]$s.Default
+            Say ''
+            if (Ask-YesNo "[선택] $($s.Name) — 진행할까요? ($($s.Desc))" $def) { $selected += $k } else { Add-Result $s.Name '건너뜀' '선택 안 함' }
+        } else { $selected += $k }
+    }
+}
+
+# 할 일 미리 보기
+$total = $selected.Count
+Say ''
+Say "  ── 역할: $($roleInfo.Title) · 할 일 $total 가지 ──" 'Green'
+$i = 0
+foreach ($k in $selected) {
+    $i++; $s = $Catalog[$k]
+    $tag = @()
+    if ($s.Admin) { $tag += '관리자' }
+    if ($s.Optional) { $tag += "선택·기본 $(if($s.Default){'예'}else{'아니오'})" }
+    if ($s.Ask) { $tag += '물어봄' }
+    $have = $false; try { $have = [bool](& $s.Check) } catch { Write-Log "이미 있음 확인 실패: $($s.Name) — $($_.Exception.Message)" }
+    if ($have) { $tag += '이미 있음' }
+    $t = if ($tag) { ' [' + ($tag -join ', ') + ']' } else { '' }
+    Say ("   {0,2}. {1}{2}" -f $i, $s.Name, $t)
+    Say ("       {0}" -f $s.Desc) 'DarkGray'
+}
+if ($roleInfo.ClaudeSettings) { Say '   +  Claude Code 전역 설정 (bypass, 개발 서버 규칙) — 따로 묻고 기본값은 "아니오"' }
+Say ''
+if (-not $DryRun) {
+    $go = Read-Host '  시작하려면 Enter, 그만두려면 n'
+    if ($go -match '^(n|no|ㅜ|아니)') { Say '  그만둡니다.'; return }
+}
+
+# 실행
+Set-QuickEdit $false
+try {
+    $i = 0
+    foreach ($k in $selected) {
+        $i++; $s = $Catalog[$k]
+        Say ''
+        Say ("  [{0}/{1}] {2} {3}" -f $i, $total, $s.Name, $(if ($DryRun) { '— 할 일' } else { '진행 중...' })) 'Cyan'
+        Say-Info $s.Desc
+        if ($s.Admin) { Say-Info '※ 이 단계는 관리자 권한이 필요해 따로 확인 창이 뜹니다.' }
+
+        $have = $false; try { $have = [bool](& $s.Check) } catch { Write-Log "이미 있음 확인 실패: $($s.Name) — $($_.Exception.Message)" }
+        if ($have) { Say-Skip '이미 있습니다. 건너뜁니다.'; Add-Result $s.Name '이미 있음' ''; continue }
+
+        if ($s.Optional -and $DryRun) {
+            if (-not (Ask-YesNo "[선택] $($s.Name) — 진행할까요?" ([bool]$s.Default))) { Add-Result $s.Name '건너뜀' '기본값 아니오'; continue }
+        }
+        if ($s.Ask) {
+            if (-not (Ask-YesNo $s.Ask ([bool]$s.Default))) { Say-Skip '건너뜁니다.'; Add-Result $s.Name '건너뜀' '선택 안 함'; continue }
+        }
+        if ($DryRun) { Add-Result $s.Name '미리보기' ''; continue }
+
+        try {
+            $r = @(& $s.Run) | Select-Object -Last 1
+            switch ($r) {
+                'ALREADY' { Say-Skip '이미 설치돼 있었습니다.'; Add-Result $s.Name '이미 있음' '' }
+                'SKIP'    { Say-Skip '건너뜁니다.'; Add-Result $s.Name '건너뜀' '' }
+                'GUIDE'   { Add-Result $s.Name '안내함' '직접 할 일 있음 (위 안내 참고)' }
+                default   { Say-Ok '완료'; Add-Result $s.Name '설치됨' '' }
+            }
+        } catch {
+            Say-Fail $_.Exception.Message
+            Add-Result $s.Name '실패' $_.Exception.Message
+        }
+    }
+
+    if ($roleInfo.ClaudeSettings) {
+        Say ''
+        Say '  [+] Claude Code 전역 설정 (선택)' 'Cyan'
+        Set-ClaudeBypass
+        Add-ClaudeDevRule
+    }
+} finally {
+    Set-QuickEdit $true
+}
+
+# 결과
+Say ''
+Say '  ═══════════════ 결과 ═══════════════' 'Green'
+$table = $Results | Format-Table -AutoSize -Wrap | Out-String
+Write-Host $table
+Write-Log $table
+$fails = @($Results | Where-Object { $_.결과 -eq '실패' })
+if ($fails) { Say "  실패 $($fails.Count) 건 — 위 '내용' 칸과 기록 파일을 확인하세요." 'Red' }
+
+Say '  다음에 할 일' 'Green'
+if ($selected -contains 'claude') { Say '   · 새 파워셸 창에서 claude 를 실행해 로그인하세요.' }
+if ($selected -contains 'herdr') { Say '   · Herdr 를 열고 Spaces 옆 + (또는 Ctrl+Shift+N) 로 Space 를 만든 뒤 cd 프로젝트폴더 → claude' }
+if ($RoleKey -eq '작업PC') {
+    $ip = $script:Answers.TailscaleIp
+    Say "   · 이 PC 주소: $(if($ip){"$env:USERNAME@$ip"}else{'(Tailscale 로그인 후 tailscale ip -4)'}) — 조종 PC 설치 때 필요합니다."
+    Say '   · 휴대폰 Herdr 앱의 키는 바탕화면 [SSH 키 등록] 으로 등록하세요.'
+}
+if ($RoleKey -eq '조종PC') { Say '   · Herdr 열기 → Add a machine → 사용자@100.x.x.x → Add' }
+Say '   · 자세한 사용법과 문제 해결: 사용설명서.md'
+if (-not $DryRun) { Say "   · 기록 파일: $LogFile" 'Gray' }
+Say '   · 새로 깐 프로그램은 창을 새로 열어야 인식됩니다.' 'Yellow'
+Say ''
+if (-not $DryRun -and -not $PSBoundParameters.ContainsKey('Role')) { [void](Read-Host '  Enter 를 누르면 끝납니다') }
