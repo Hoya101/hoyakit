@@ -1,7 +1,7 @@
 # 호야 설치기 (HoyaKit)
 
 윈도우 PC에 **개발 도구 + Herdr 원격 작업 환경**을 한 번에 깔아 주는 설치기.
-Windows 10 / 11 (x64), 윈도우 파워셸 5.1 이상. **맥(macOS)은 아직 지원하지 않는다.**
+Windows 10 / 11 (x64, `install.ps1`) · macOS (`install.sh`, 기본 bash 3.2 에서 동작).
 
 ## 실행
 
@@ -12,6 +12,14 @@ Windows 10 / 11 (x64), 윈도우 파워셸 5.1 이상. **맥(macOS)은 아직 �
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -c "irm https://github.com/Hoya101/hoyakit/releases/latest/download/install.ps1 -OutFile $env:TEMP\hoyakit.ps1; & $env:TEMP\hoyakit.ps1"
 ```
+
+**맥** — 터미널에 한 줄 붙여 넣기
+
+```bash
+/bin/bash -c "$(curl -fsSL https://github.com/Hoya101/hoyakit/releases/latest/download/install.sh)"
+```
+
+맥판은 Homebrew(맥용 설치 도구)로 깔고, 역할 메뉴·`--role`·`--dry-run`은 윈도우판과 같다. 차이는 아래 「맥판 차이」 참고.
 
 > `irm … | iex` 형태를 쓰지 않는 이유: 윈도우 파워셸 5.1의 `irm` 은 GitHub 배포 파일을 서유럽 글자로 읽어서 한글 안내가 깨진다. 파일로 저장한 뒤 실행하면 한글이 그대로 나온다.
 
@@ -45,6 +53,21 @@ powershell -NoProfile -ExecutionPolicy Bypass -c "irm https://github.com/Hoya101
 | Vercel CLI | `npm i -g vercel` |
 | Supabase CLI | GitHub `supabase/cli` 공식 배포 zip + `checksums.txt` 지문(SHA-256) 확인 → `%LOCALAPPDATA%\HoyaKit\bin` |
 
+## 맥판 차이 (`install.sh`)
+
+| 항목 | 맥에서는 |
+|---|---|
+| 설치 도구 | Xcode 명령줄 도구 → Homebrew (공식 설치 스크립트) |
+| 프로그램 | `brew install git node gh python@3.12 supabase/tap/supabase`, `brew install --cask visual-studio-code tailscale-app codex` — 2026-12-20 formulae.brew.sh 확인 |
+| Claude Code / Herdr | 공식 `curl -fsSL https://claude.ai/install.sh \| bash` / `curl -fsSL https://releases.herdr.dev/app/install.sh \| sh` |
+| 절전 끄기 | `sudo pmset -c sleep 0` (전원 연결 시 잠자기만, 화면 끄기는 그대로) |
+| SSH 서버 | 「원격 로그인」 켜기. 명령이 막히면 설정 → 일반 → 공유 화면을 열어 안내 |
+| 방화벽 규칙 | 맥 방화벽은 앱 단위라 규칙을 만들지 않음. 개발 서버 첫 실행 때 「허용」 안내 |
+| 키 등록 도우미 | `~/.hoyakit/키등록.sh` + 데스크탑 `SSH 키 등록.command` (`~/.ssh/authorized_keys` 만 사용) |
+| 조종 Mac → 작업 PC 키 등록 | 작업 PC 가 윈도우면 파워셸 원격 등록(두 곳 + 권한 정리), 맥이면 `ssh-copy-id` |
+| 기록 | `~/Library/Logs/HoyaKit/설치_날짜시간.log` |
+| 관리자 비밀번호 | macOS 의 sudo·Homebrew 가 직접 묻는다. 설치기는 받지 않는다 |
+
 ## 만드는 것·남기는 것
 
 - 기록: `%LOCALAPPDATA%\HoyaKit\logs\설치_날짜시간.log`
@@ -62,7 +85,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -c "irm https://github.com/Hoya101
 
 | 파일 | 내용 |
 |---|---|
-| `install.ps1` | 설치기 본체 (한 파일로 완결, UTF-8 BOM) |
+| `install.ps1` | 설치기 본체 — 윈도우 (한 파일로 완결, UTF-8 BOM) |
+| `install.sh` | 설치기 본체 — 맥 (한 파일로 완결, 키등록 도우미 포함) |
 | `키등록.ps1` | 작업 PC용 키 등록 도우미 (`install.ps1 -ExportKeyHelper` 로 만든 것과 같음) |
 | `실행.bat` | 더블클릭 실행 |
 | `사용설명서.md` | 직원·강의용 사용법과 문제 해결 |

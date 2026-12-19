@@ -1,0 +1,553 @@
+#!/bin/bash
+# ─────────────────────────────────────────────────────────────
+#  호야 설치기 (HoyaKit) — macOS 판
+#  개발 도구 + Herdr 원격 작업 환경을 한 번에 설치한다.
+#
+#  실행 (터미널에 한 줄)
+#    /bin/bash -c "$(curl -fsSL https://github.com/Hoya101/hoyakit/releases/latest/download/install.sh)"
+#  옵션
+#    --role 작업PC | 조종PC | 기본   메뉴 없이 바로 그 역할로 실행 (work / control / basic 도 됨)
+#    --dry-run                      아무것도 설치·변경하지 않고 할 일만 보여 줌
+#
+#  하지 않는 것: 되돌릴 수 없는 시스템 설정 변경, 비밀번호·토큰 입력받기/저장(관리자 비밀번호는
+#               macOS 의 sudo 가 직접 묻는다), 동의 없는 bypass 설정, 외부로 정보 전송.
+#  macOS 기본 bash 3.2 에서 동작하도록 짠다 (연관 배열·mapfile 쓰지 않음).
+# ─────────────────────────────────────────────────────────────
+
+# ═══ 설치 목록 — Homebrew 이름은 2026-12-20 formulae.brew.sh 에서 확인함 ═══
+BREW_INSTALL_URL='https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh'
+CLAUDE_INSTALL_CMD='curl -fsSL https://claude.ai/install.sh | bash'                 # Claude Code 공식
+HERDR_INSTALL_CMD='curl -fsSL https://releases.herdr.dev/app/install.sh | sh'      # herdr.dev/download
+F_GIT='git'; F_NODE='node'; F_GH='gh'; F_PYTHON='python@3.12'
+F_SUPABASE='supabase/tap/supabase'                                                 # Supabase 공식 맥 설치 방법
+C_VSCODE='visual-studio-code'; C_TAILSCALE='tailscale-app'; C_CODEX='codex'
+VSCODE_KO='MS-CEINTL.vscode-language-pack-ko'
+CLAUDE_RULE_TITLE='## 개발 서버 실행 규칙'
+
+KIT_HOME="$HOME/.hoyakit"
+KEY_HELPER="$KIT_HOME/키등록.sh"
+LOG_DIR="$HOME/Library/Logs/HoyaKit"
+STAMP=$(date +%Y%m%d_%H%M%S)
+LOG_FILE="$LOG_DIR/설치_$STAMP.log"
+LOCAL_BIN="$HOME/.local/bin"
+
+ROLE=''; DRYRUN=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --role) ROLE="${2:-}"; shift 2 ;;
+    --role=*) ROLE="${1#--role=}"; shift ;;
+    --dry-run|-n) DRYRUN=1; shift ;;
+    -h|--help) sed -n '2,15p' "$0" 2>/dev/null; exit 0 ;;
+    *) echo "모르는 옵션: $1"; exit 2 ;;
+  esac
+done
+case "$ROLE" in
+  ''|기본|작업PC|조종PC) ;;
+  basic) ROLE='기본' ;; work) ROLE='작업PC' ;; control) ROLE='조종PC' ;;
+  *) echo "--role 은 작업PC / 조종PC / 기본 중 하나입니다."; exit 2 ;;
+esac
+
+# ═══ 화면·기록 도우미 ═══
+if [ -t 1 ]; then G=$'\033[32m'; Y=$'\033[33m'; R=$'\033[31m'; C=$'\033[36m'; D=$'\033[90m'; N=$'\033[0m'; else G=''; Y=''; R=''; C=''; D=''; N=''; fi
+log()  { [ "$DRYRUN" = 1 ] && return 0; mkdir -p "$LOG_DIR" 2>/dev/null; printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*" >> "$LOG_FILE" 2>/dev/null; return 0; }
+say()  { printf '%s\n' "$*"; log "$*"; }
+ok()   { printf '    %s✔ %s%s\n' "$G" "$*" "$N"; log "OK $*"; }
+skip() { printf '    %s→ %s%s\n' "$D" "$*" "$N"; log "SKIP $*"; }
+warn() { printf '    %s! %s%s\n' "$Y" "$*" "$N"; log "WARN $*"; }
+bad()  { printf '    %s✖ %s%s\n' "$R" "$*" "$N"; log "FAIL $*"; }
+info() { printf '      %s\n' "$*"; log "$*"; }
+
+RES_N=(); RES_S=(); RES_M=()
+add_result() { RES_N+=("$1"); RES_S+=("$2"); RES_M+=("${3:-}"); log "결과: $1 = $2 ${3:-}"; }
+
+# 대답은 항상 키보드(/dev/tty)에서 읽는다 — curl 로 받은 스크립트도 묻고 답할 수 있게
+read_tty() { local __v; IFS= read -r __v < /dev/tty || __v=''; printf '%s' "$__v"; }
+
+ask_yn() {  # ask_yn "질문" y|n  → 예면 0
+  local q="$1" def="$2" hint a
+  if [ "$def" = y ]; then hint='Y/n'; else hint='y/N'; fi
+  if [ "$DRYRUN" = 1 ]; then info "(물어봄) $q [$hint] — 미리보기에선 기본값 $([ "$def" = y ] && echo 예 || echo 아니오)"; [ "$def" = y ]; return; fi
+  printf '    %s [%s] ' "$q" "$hint"; a=$(read_tty); log "질문: $q → '$a'"
+  [ -z "$a" ] && { [ "$def" = y ]; return; }
+  case "$a" in y|Y|yes|예|네|응|ㅛ|ㅇ) return 0 ;; *) return 1 ;; esac
+}
+wait_enter() { [ "$DRYRUN" = 1 ] && return 0; printf '    %s ' "${1:-준비되면 Enter 를 누르세요}"; read_tty >/dev/null; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+sudo_tips() {
+  say "${Y}    ┌ 관리자 비밀번호 (Mac 로그인 비밀번호) ─────────────${N}"
+  say "${Y}    │ · 입력해도 화면에 아무것도 안 보이는 게 정상입니다. 치고 Enter.${N}"
+  say "${Y}    │ · 이 설치기는 비밀번호를 받지 않습니다. macOS 가 직접 묻습니다.${N}"
+  say "${Y}    └──────────────────────────────────────────${N}"
+}
+ssh_tips() {
+  say "${Y}    ┌ 비밀번호 입력 전에 꼭 읽어 주세요 ───────────────────${N}"
+  say "${Y}    │ · 작업 PC 의 로그인 비밀번호를 칩니다. 화면에 안 보이는 게 정상입니다.${N}"
+  say "${Y}    │ · 2분 안에 입력하고 Enter. 늦으면 접속이 끊깁니다.${N}"
+  say "${Y}    │ · 한/영 입력이 영어인지 확인하세요 (Caps Lock 도).${N}"
+  say "${Y}    └──────────────────────────────────────────${N}"
+}
+
+# 로그인 셸(zsh) 설정 파일에 한 줄 넣기 — 이미 있으면 그대로 둠
+ensure_profile_line() {
+  local line="$1" f="$HOME/.zprofile"
+  touch "$f"
+  grep -qsF "$line" "$f" || { printf '\n# 호야 설치기\n%s\n' "$line" >> "$f"; info "~/.zprofile 에 추가: $line"; }
+}
+ensure_local_bin() {
+  mkdir -p "$LOCAL_BIN"
+  case ":$PATH:" in *":$LOCAL_BIN:"*) ;; *) export PATH="$LOCAL_BIN:$PATH" ;; esac
+  ensure_profile_line 'export PATH="$HOME/.local/bin:$PATH"'
+}
+load_brew() {
+  local b
+  for b in /opt/homebrew/bin/brew /usr/local/bin/brew; do
+    [ -x "$b" ] && { eval "$("$b" shellenv)"; return 0; }
+  done
+  return 1
+}
+brew_formula() { brew install "$1" || { ERR="brew install $1 실패"; return 1; }; }
+brew_cask()    { brew install --cask "$1" || { ERR="brew install --cask $1 실패"; return 1; }; }
+ts_cli() {
+  if have tailscale; then echo tailscale
+  elif [ -x /Applications/Tailscale.app/Contents/MacOS/Tailscale ]; then echo /Applications/Tailscale.app/Contents/MacOS/Tailscale
+  fi
+}
+ts_ip() { local t; t=$(ts_cli); [ -n "$t" ] || return 1; "$t" ip -4 2>/dev/null | grep -E '^100\.' | head -1; }
+
+# ═══ 키 등록 — 윈도우 작업 PC 로 보낼 파워셸 코드 (install.ps1 의 RegisterCore 와 같은 내용) ═══
+read -r -d '' PS_CORE <<'PSEOF'
+function Add-HoyaKey([string]$Key) {
+    $Key = ($Key -replace '\s+', ' ').Trim().Trim('"').Trim("'")
+    if ($Key -notmatch '^(ssh-ed25519|ssh-rsa) [A-Za-z0-9+/=]+( .*)?$') { return 'BADKEY' }
+    $out = @()
+    $targets = @(
+        @{ Path = (Join-Path $env:ProgramData 'ssh\administrators_authorized_keys'); Admin = $true },
+        @{ Path = (Join-Path $env:USERPROFILE '.ssh\authorized_keys'); Admin = $false }
+    )
+    $body = ($Key -split ' ')[1]
+    foreach ($t in $targets) {
+        try {
+            $dir = Split-Path $t.Path
+            if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Force $dir | Out-Null }
+            $lines = @()
+            if (Test-Path $t.Path) { $lines = @(Get-Content -LiteralPath $t.Path -ErrorAction SilentlyContinue) }
+            if ($lines | Where-Object { $_ -like "*$body*" }) { $out += "SKIP|$($t.Path)" }
+            else {
+                $enc = New-Object System.Text.UTF8Encoding $false
+                $prefix = ''
+                if ((Test-Path $t.Path) -and (Get-Item $t.Path).Length -gt 0) {
+                    $raw = [IO.File]::ReadAllText($t.Path)
+                    if (-not $raw.EndsWith("`n")) { $prefix = "`r`n" }
+                }
+                [IO.File]::AppendAllText($t.Path, $prefix + $Key + "`r`n", $enc)
+                $out += "ADD|$($t.Path)"
+            }
+            if ($t.Admin) {
+                & icacls.exe $t.Path /inheritance:r /grant 'Administrators:F' /grant 'SYSTEM:F' | Out-Null
+                if ($LASTEXITCODE -ne 0) { $out += "ACLFAIL|$($t.Path)" } else { $out += "ACL|$($t.Path)" }
+            }
+        } catch { $out += "FAIL|$($t.Path)|$($_.Exception.Message)" }
+    }
+    return ($out -join ';')
+}
+PSEOF
+
+# ═══ 맥 작업 PC 용 키 등록 도우미 (키등록.sh) ═══
+read -r -d '' KEY_HELPER_SCRIPT <<'KHEOF'
+#!/bin/bash
+# 키등록.sh — 이 Mac(작업 PC)에 다른 기기(휴대폰 Herdr 앱, 조종 PC)의 공개 키를 등록한다
+# 만든 곳: 호야 설치기(install.sh)
+AK="$HOME/.ssh/authorized_keys"
+echo ''
+echo '  ═══ SSH 공개 키 등록 ═══'
+echo '  휴대폰 Herdr 앱이나 조종 PC 에서 보여 준 공개 키 한 줄을 붙여 넣으세요.'
+echo '  (ssh-ed25519 또는 ssh-rsa 로 시작합니다. 따옴표는 붙이지 않아도 됩니다.)'
+echo ''
+while true; do
+  printf '  공개 키: '; IFS= read -r k
+  [ -z "$k" ] && { echo '  아무것도 입력하지 않아 끝냅니다.'; break; }
+  k=$(printf '%s' "$k" | tr -s ' \t' ' ' | sed -e 's/^[ "'"'"']*//' -e 's/[ "'"'"']*$//')
+  if ! printf '%s' "$k" | grep -Eq '^(ssh-ed25519|ssh-rsa) [A-Za-z0-9+/=]+( .*)?$'; then
+    echo '  공개 키 모양이 아닙니다. ssh-ed25519 또는 ssh-rsa 로 시작하는 한 줄 전체를 넣어 주세요.'; continue
+  fi
+  body=$(printf '%s' "$k" | cut -d' ' -f2)
+  mkdir -p "$HOME/.ssh"; chmod 700 "$HOME/.ssh"; touch "$AK"; chmod 600 "$AK"
+  if grep -qF "$body" "$AK"; then echo "  [이미 있음] $AK"
+  else
+    [ -s "$AK" ] && [ "$(tail -c1 "$AK" | od -An -c | tr -d ' ')" != '\n' ] && printf '\n' >> "$AK"
+    printf '%s\n' "$k" >> "$AK"; echo "  [등록] $AK"
+  fi
+  echo ''; echo '  끝났습니다. 휴대폰이나 다른 PC 에서 다시 Connect 해 보세요.'
+  printf '  키를 하나 더 등록할까요? (y/n) '; read -r more
+  case "$more" in y|Y|yes|예|네|응) ;; *) break ;; esac
+done
+printf '  Enter 를 누르면 끝납니다'; read -r _
+KHEOF
+
+# ═══ 단계 정보 — meta 키 → "이름^설명^관리자(1/0)^선택(1/0)^기본값(y/n)^미리 물을 말" ═══
+meta() {
+  case "$1" in
+    clt)       echo "Xcode 명령줄 도구^xcode-select --install — Git·컴파일러 등 기본 개발 도구 (Homebrew 에 필요)^0^0^y^" ;;
+    brew)      echo "Homebrew^공식 설치 스크립트 — 맥용 설치 도구 (관리자 비밀번호를 macOS 가 물음)^1^0^y^" ;;
+    git)       echo "Git^brew install $F_GIT (Xcode 명령줄 도구의 git 이 있으면 건너뜀)^0^0^y^" ;;
+    node)      echo "Node.js^brew install $F_NODE — 웹 프로그램 실행 도구 (npm 포함)^0^0^y^" ;;
+    gh)        echo "GitHub CLI^brew install $F_GH^0^0^y^" ;;
+    vscode)    echo "VS Code + 한국어 팩^brew install --cask $C_VSCODE + 확장 $VSCODE_KO^0^0^y^" ;;
+    python)    echo "Python 3.12^brew install $F_PYTHON^0^1^y^" ;;
+    vercel)    echo "Vercel CLI^npm i -g vercel — 웹사이트 배포 도구 (Node.js 필요)^0^1^y^" ;;
+    supabase)  echo "Supabase CLI^brew install $F_SUPABASE (Supabase 공식 맥 설치 방법)^0^1^y^" ;;
+    claude)    echo "Claude Code^공식 설치 명령: $CLAUDE_INSTALL_CMD^0^0^y^" ;;
+    codex)     echo "Codex^brew install --cask $C_CODEX (OpenAI 공식) — 확인 없이 실행하는 설정은 하지 않음^0^1^n^" ;;
+    herdr)     echo "Herdr^공식 설치 명령: $HERDR_INSTALL_CMD (관리자 필요 없음)^0^0^y^" ;;
+    sleep)     echo "잠자기 끄기 (전원 연결 시)^sudo pmset -c sleep 0 (화면 끄기는 그대로)^1^0^y^작업 PC 가 잠들면 에이전트가 멈춥니다. 전원 연결 상태의 잠자기를 끌까요?" ;;
+    remote)    echo "원격 로그인(SSH) 켜기^sudo systemsetup -setremotelogin on — 안 되면 설정 화면을 열어 안내^1^0^y^다른 기기가 이 Mac 에 SSH 로 접속할 수 있게 원격 로그인을 켤까요?" ;;
+    tailscale) echo "Tailscale^brew install --cask $C_TAILSCALE — 집·회사·휴대폰을 하나의 사설망으로 연결^0^0^y^" ;;
+    tslogin)   echo "Tailscale 로그인 + 100.x 주소^메뉴 막대 아이콘 → Log in 안내 → tailscale ip -4^0^0^y^" ;;
+    keyhelper) echo "키 등록 도우미 만들기^$KEY_HELPER + 데스크탑 [SSH 키 등록.command]^0^0^y^" ;;
+    sshkey)    echo "SSH 키 만들기^~/.ssh/id_ed25519 가 없을 때만 ssh-keygen (비밀문구 없음 → Herdr 자동 접속용)^0^0^y^" ;;
+    pubkey)    echo "공개 키 보여주기 + 복사^id_ed25519.pub 를 화면에 보여 주고 클립보드(pbcopy)에 복사^0^0^y^" ;;
+    remotekey) echo "작업 PC 에 키 자동 등록^작업 PC 주소(사용자@100.x.x.x) 입력 → 비밀번호 로그인 한 번으로 등록 (윈도우·맥 모두)^0^1^y^" ;;
+    sshtest)   echo "비밀번호 없이 접속 테스트^ssh -o BatchMode=yes 사용자@주소 \"echo ok\"^0^0^y^" ;;
+  esac
+}
+field() { meta "$1" | cut -d'^' -f"$2"; }
+
+# ═══ 이미 있는지 확인 — 있으면 0 ═══
+check() {
+  case "$1" in
+    clt)       xcode-select -p >/dev/null 2>&1 ;;
+    brew)      have brew || [ -x /opt/homebrew/bin/brew ] || [ -x /usr/local/bin/brew ] ;;
+    git)       have git ;;
+    node)      have node ;;
+    gh)        have gh ;;
+    vscode)    return 1 ;;   # 한국어 팩까지 보려고 실행 단계에서 나눠 확인
+    python)    have python3.12 ;;
+    vercel)    have vercel ;;
+    supabase)  have supabase ;;
+    claude)    have claude || [ -x "$LOCAL_BIN/claude" ] ;;
+    codex)     have codex ;;
+    herdr)     [ -d "$HOME/Applications/Herdr.app" ] || [ -d /Applications/Herdr.app ] ;;
+    remote)    have nc && nc -z -G 2 127.0.0.1 22 >/dev/null 2>&1 ;;
+    tailscale) [ -d /Applications/Tailscale.app ] ;;
+    sshkey)    [ -f "$HOME/.ssh/id_ed25519" ] ;;
+    *)         return 1 ;;
+  esac
+}
+
+# ═══ 실행 — 0 완료 / 10 이미 있음 / 11 건너뜀 / 12 안내함 / 그 밖 실패(ERR 에 이유) ═══
+run() {
+  ERR=''
+  case "$1" in
+    clt)
+      xcode-select --install >/dev/null 2>&1
+      info '설치 창이 뜨면 [설치] 를 누르세요. 끝날 때까지 몇 분 걸립니다.'
+      local i=0
+      while ! xcode-select -p >/dev/null 2>&1; do
+        i=$((i+1)); [ $i -gt 120 ] && { ERR='30분 안에 끝나지 않았습니다. 설치가 끝난 뒤 다시 실행하세요.'; return 1; }
+        sleep 15
+      done ;;
+    brew)
+      sudo_tips
+      /bin/bash -c "$(curl -fsSL "$BREW_INSTALL_URL")" < /dev/tty || { ERR='Homebrew 설치 스크립트가 오류로 끝났습니다.'; return 1; }
+      load_brew || { ERR='brew 명령을 찾지 못했습니다.'; return 1; }
+      ensure_profile_line "eval \"\$($(command -v brew) shellenv)\"" ;;
+    git)       brew_formula "$F_GIT" || return 1 ;;
+    node)      brew_formula "$F_NODE" || return 1 ;;
+    gh)        brew_formula "$F_GH" || return 1 ;;
+    python)    brew_formula "$F_PYTHON" || return 1 ;;
+    supabase)  brew_formula "$F_SUPABASE" || return 1 ;;
+    codex)     brew_cask "$C_CODEX" || return 1 ;;
+    tailscale) brew_cask "$C_TAILSCALE" || return 1 ;;
+    vscode)
+      local r=0 code
+      if [ -d "/Applications/Visual Studio Code.app" ] || have code; then skip 'VS Code 는 이미 있습니다.'; r=10
+      else brew_cask "$C_VSCODE" || return 1; fi
+      code=$(command -v code 2>/dev/null)
+      [ -z "$code" ] && code="/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"
+      if [ ! -x "$code" ]; then warn 'code 명령을 찾지 못해 한국어 팩은 건너뜁니다.'; return $r; fi
+      if "$code" --list-extensions 2>/dev/null | grep -qi "^$VSCODE_KO$"; then skip '한국어 팩도 이미 있습니다.'
+      else "$code" --install-extension "$VSCODE_KO" --force >/dev/null 2>&1 && { ok '한국어 팩 설치 (VS Code 를 다시 열면 한글 메뉴)'; r=0; }; fi
+      return $r ;;
+    vercel)
+      have npm || { ERR='npm 이 없습니다. Node.js 를 먼저 설치하세요.'; return 1; }
+      npm install -g vercel || { ERR='npm 설치가 오류로 끝났습니다.'; return 1; } ;;
+    claude)
+      bash -c "$CLAUDE_INSTALL_CMD" || { ERR='Claude Code 설치 명령이 오류로 끝났습니다.'; return 1; }
+      ensure_local_bin
+      local v; v=$(claude --version 2>&1) || { ERR="설치 후 claude --version 이 실행되지 않습니다. 새 창에서 확인하세요. $v"; return 1; }
+      ok "claude --version → $v" ;;
+    herdr)
+      sh -c "$HERDR_INSTALL_CMD" || { ERR='Herdr 설치 명령이 오류로 끝났습니다.'; return 1; }
+      ensure_local_bin
+      check herdr || { ERR='Herdr.app 이 생기지 않았습니다.'; return 1; }
+      ok 'Herdr.app 설치 확인 (Launchpad·응용 프로그램에서 열 수 있어요)'
+      if hc --help >/dev/null 2>&1; then ok 'hc --help 실행 확인'; else warn 'hc --help 가 아직 실행되지 않습니다. 새 터미널 창에서 다시 확인하세요.'; fi ;;
+    sleep)
+      sudo_tips
+      sudo pmset -c sleep 0 || { ERR='pmset 이 실패했습니다.'; return 1; } ;;
+    remote)
+      sudo_tips
+      if sudo systemsetup -setremotelogin on >/dev/null 2>&1 && check remote; then ok '원격 로그인이 켜졌습니다.'; return 0; fi
+      warn '명령으로 켜지 못했습니다 (최근 macOS 는 터미널에 「전체 디스크 접근 권한」이 있어야 합니다).'
+      info '설정 화면을 엽니다: 일반 → 공유 → 「원격 로그인」 켜기'
+      open 'x-apple.systempreferences:com.apple.Sharing-Settings.extension' 2>/dev/null || open -b com.apple.systempreferences 2>/dev/null
+      wait_enter '켰으면 Enter'
+      check remote || { ERR='아직 원격 로그인(22번 포트)이 열려 있지 않습니다.'; return 1; } ;;
+    tslogin)
+      local ip; ip=$(ts_ip)
+      if [ -z "$ip" ]; then
+        open -a Tailscale 2>/dev/null
+        info '화면 위 메뉴 막대의 Tailscale 아이콘 → Log in 으로 로그인하세요.'
+        info '모든 기기(작업 PC·조종 PC·휴대폰)에서 같은 계정으로 로그인해야 합니다.'
+        wait_enter '로그인을 마쳤으면 Enter (건너뛰려면 그냥 Enter)'
+        ip=$(ts_ip)
+      fi
+      if [ -n "$ip" ]; then TS_IP="$ip"; ok "이 Mac 의 Tailscale 주소: $ip  ← 메모해 두세요"; return 0; fi
+      warn '아직 주소를 못 받았습니다. 로그인한 뒤 tailscale ip -4 로 확인하세요.'; return 12 ;;
+    keyhelper)
+      mkdir -p "$KIT_HOME"
+      printf '%s\n' "$KEY_HELPER_SCRIPT" > "$KEY_HELPER"; chmod +x "$KEY_HELPER"
+      local cmdf="$HOME/Desktop/SSH 키 등록.command"
+      printf '#!/bin/bash\n"%s"\n' "$KEY_HELPER" > "$cmdf"; chmod +x "$cmdf"
+      ok '데스크탑에 [SSH 키 등록.command] 를 만들었습니다 (더블클릭).' ;;
+    sshkey)
+      have ssh-keygen || { ERR='ssh-keygen 이 없습니다.'; return 1; }
+      mkdir -p "$HOME/.ssh"; chmod 700 "$HOME/.ssh"
+      ssh-keygen -t ed25519 -N '' -f "$HOME/.ssh/id_ed25519" -C "$(id -un)@$(scutil --get LocalHostName 2>/dev/null || hostname -s)" -q || { ERR='SSH 키를 만들지 못했습니다.'; return 1; } ;;
+    pubkey)
+      [ -f "$HOME/.ssh/id_ed25519.pub" ] || { ERR='공개 키 파일이 없습니다.'; return 1; }
+      PUBKEY=$(cat "$HOME/.ssh/id_ed25519.pub")
+      say ''; say "    ${C}$PUBKEY${N}"; say ''
+      if printf '%s' "$PUBKEY" | pbcopy 2>/dev/null; then ok '클립보드에 복사했습니다. 작업 PC 의 [SSH 키 등록] 에 붙여 넣어도 됩니다.'
+      else warn '클립보드 복사는 실패했습니다. 위 줄을 직접 복사하세요.'; fi ;;
+    remotekey)
+      read_work_addr || return 11
+      [ -n "${PUBKEY:-}" ] || PUBKEY=$(cat "$HOME/.ssh/id_ed25519.pub" 2>/dev/null)
+      [ -n "$PUBKEY" ] || { ERR='공개 키가 없습니다.'; return 1; }
+      local os out
+      printf '    작업 PC 는 윈도우인가요, 맥인가요? (w = 윈도우 / m = 맥) '; os=$(read_tty)
+      ssh_tips
+      case "$os" in
+        m|M|맥)
+          ssh-copy-id -i "$HOME/.ssh/id_ed25519.pub" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 "$WORK_ADDR" || { ERR='ssh-copy-id 가 실패했습니다. 주소·비밀번호·원격 로그인을 확인하세요.'; return 1; } ;;
+        *)
+          local q="'" enc
+          enc=$(printf '%s\r\nWrite-Output (%sHOYA:%s + (Add-HoyaKey %s%s%s))' "$PS_CORE" "$q" "$q" "$q" "$(printf '%s' "$PUBKEY" | sed "s/'/''/g")" "$q" | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n')
+          out=$(ssh -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 "$WORK_ADDR" "powershell -NoProfile -NonInteractive -EncodedCommand $enc" 2>&1)
+          log "$out"
+          local res; res=$(printf '%s' "$out" | grep -o 'HOYA:[^[:space:]]*' | head -1 | sed 's/^HOYA://')
+          [ -n "$res" ] || { ERR="등록 결과를 받지 못했습니다. 주소·비밀번호·작업 PC 의 sshd 를 확인하세요. $out"; return 1; }
+          local IFS=';' p
+          for p in $res; do
+            case "$p" in
+              ADD\|*) ok "등록: ${p#ADD|}" ;; SKIP\|*) skip "이미 있음: ${p#SKIP|}" ;; ACL\|*) ok "권한 정리: ${p#ACL|}" ;; *) warn "$p" ;;
+            esac
+          done
+          case "$res" in *FAIL*ProgramData*) warn '관리자 계정용 파일 등록이 실패했습니다. 작업 PC 의 [SSH 키 등록] 으로 직접 등록하세요.' ;; esac ;;
+      esac ;;
+    sshtest)
+      read_work_addr || return 11
+      local o; o=$(ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 "$WORK_ADDR" 'echo ok' 2>&1)
+      log "$o"
+      printf '%s' "$o" | grep -q '^ok' && { ok '비밀번호 없이 접속됩니다.'; return 0; }
+      ERR="비밀번호 없이 접속되지 않습니다: $o"; return 1 ;;
+  esac
+  return 0
+}
+
+WORK_ADDR=''; WORK_ASKED=0
+read_work_addr() {
+  [ "$WORK_ASKED" = 1 ] && { [ -n "$WORK_ADDR" ]; return; }
+  WORK_ASKED=1
+  info '작업 PC 주소를 사용자이름@Tailscale주소 로 적어 주세요. 예) kim@100.101.102.103'
+  while true; do
+    printf '    작업 PC 주소 (건너뛰려면 Enter) '; WORK_ADDR=$(read_tty)
+    [ -z "$WORK_ADDR" ] && return 1
+    printf '%s' "$WORK_ADDR" | grep -Eq '^[^@[:space:]]+@[A-Za-z0-9._-]+$' && return 0
+    warn '모양이 맞지 않습니다. 예) kim@100.101.102.103'
+  done
+}
+
+# ═══ Claude Code 전역 설정 (선택, 기본값 꺼짐) ═══
+claude_bypass() {
+  local f="$HOME/.claude/settings.json" bak
+  say ''
+  say "${R}    ┌ 주의: bypass 모드 ─────────────────────────────${N}"
+  say "${R}    │ bypass 는 확인 없이 파일 수정·명령 실행을 합니다.${N}"
+  say "${R}    │ 원격(회사·휴대폰)에서 지시할 때도 그대로 실행됩니다.${N}"
+  say "${R}    │ 실수한 지시도 묻지 않고 실행되니, 중요한 폴더는 백업해 두세요.${N}"
+  say "${R}    └─────────────────────────────────────────────${N}"
+  ask_yn 'Claude Code 를 항상 bypass 모드로 시작하게 할까요?' n || { add_result 'Claude bypass 기본값' '건너뜀' '선택 안 함'; return; }
+  [ "$DRYRUN" = 1 ] && { add_result 'Claude bypass 기본값' '미리보기' "$f 에 permissions.defaultMode 추가"; return; }
+  have python3 || { bad 'python3 가 없어 설정 파일을 안전하게 고칠 수 없습니다.'; add_result 'Claude bypass 기본값' '실패' 'python3 없음'; return; }
+  mkdir -p "$HOME/.claude"
+  if [ -f "$f" ]; then
+    bak="$f.backup"; [ -e "$bak" ] && bak="$f.backup_$STAMP"
+    cp "$f" "$bak" && ok "백업: $bak"
+  fi
+  if python3 - "$f" <<'PY'
+import json, os, sys
+p = sys.argv[1]
+d = {}
+if os.path.exists(p):
+    s = open(p, encoding='utf-8').read()
+    if s.strip():
+        d = json.loads(s)          # 형식이 틀리면 여기서 멈추고 파일은 건드리지 않는다
+perm = d.setdefault('permissions', {})
+if not isinstance(perm, dict):
+    sys.exit('permissions 형식이 예상과 다릅니다')
+perm['defaultMode'] = 'bypassPermissions'
+open(p, 'w', encoding='utf-8').write(json.dumps(d, ensure_ascii=False, indent=2) + '\n')
+PY
+  then
+    ok "적용: $f"
+    info '되돌리기: settings.json 에서 "defaultMode": "bypassPermissions" 줄을 지우거나,'
+    info "          백업으로 덮어쓰기 → cp '$f.backup' '$f'"
+    info '이미 열려 있던 Claude 창은 /exit 후 claude --resume 으로 다시 열어야 적용됩니다.'
+    add_result 'Claude bypass 기본값' '설치됨' 'settings.json 백업 후 추가'
+  else bad 'settings.json 을 고치지 못했습니다.'; add_result 'Claude bypass 기본값' '실패' 'JSON 형식 확인 필요'; fi
+}
+claude_dev_rule() {
+  local f="$HOME/.claude/CLAUDE.md" ip="${TS_IP:-}"
+  [ -z "$ip" ] && [ "$DRYRUN" = 0 ] && ip=$(ts_ip)
+  if [ -z "$ip" ]; then
+    [ "$DRYRUN" = 1 ] && ip='100.x.x.x' || { add_result '개발 서버 원격 확인 규칙' '건너뜀' 'Tailscale 주소 없음'; return; }
+  fi
+  info '개발 서버를 0.0.0.0 으로 띄우고, 브라우저 대신 Tailscale 주소만 알려 주는 규칙을 CLAUDE.md 에 넣습니다.'
+  ask_yn "개발 서버 원격 확인 규칙을 넣을까요? (주소 $ip)" n || { add_result '개발 서버 원격 확인 규칙' '건너뜀' '선택 안 함'; return; }
+  [ "$DRYRUN" = 1 ] && { add_result '개발 서버 원격 확인 규칙' '미리보기' "$f 끝에 추가"; return; }
+  mkdir -p "$HOME/.claude"; touch "$f"
+  if grep -qF "$CLAUDE_RULE_TITLE" "$f"; then skip '이미 같은 제목이 있습니다.'; add_result '개발 서버 원격 확인 규칙' '이미 있음' ''; return; fi
+  [ -s "$f" ] && [ "$(tail -c1 "$f" | od -An -c | tr -d ' ')" != '\n' ] && printf '\n' >> "$f"
+  printf '\n%s\n- 개발 서버는 항상 0.0.0.0 으로 띄운다 (Next: -H 0.0.0.0 / Vite: --host)\n- 서버를 띄우면 브라우저를 열지 말고 http://%s:포트 주소만 알려준다\n' "$CLAUDE_RULE_TITLE" "$ip" >> "$f"
+  ok "추가: $f"; add_result '개발 서버 원격 확인 규칙' '설치됨' "$ip"
+}
+
+# ═══ 역할별 순서 ═══
+BASIC='clt brew git node gh vscode python vercel supabase claude codex'
+STEPS_BASIC="$BASIC"
+STEPS_WORK="$BASIC herdr sleep remote tailscale tslogin keyhelper"
+STEPS_CONTROL='clt brew git vscode claude tailscale tslogin herdr sshkey pubkey remotekey sshtest'
+ALL_KEYS="$BASIC herdr sleep remote tailscale tslogin keyhelper sshkey pubkey remotekey sshtest"
+
+# ═══ 시작 ═══
+clear 2>/dev/null
+say ''
+say "${G}  ╔══════════════════════════════════════════════╗${N}"
+say "${G}  ║   호야 설치기 (Mac) — 개발 도구 + Herdr 원격 작업 환경 ║${N}"
+say "${G}  ╚══════════════════════════════════════════════╝${N}"
+[ "$DRYRUN" = 1 ] && say "${C}  [미리보기 모드] 아무것도 설치하거나 바꾸지 않고, 할 일만 보여 줍니다.${N}"
+if [ "$(uname -s)" != Darwin ]; then
+  if [ "$DRYRUN" = 1 ]; then say "${Y}  (macOS 가 아니지만 미리보기라 계속합니다)${N}"; else say "${R}  이 설치기는 macOS 전용입니다. 윈도우는 install.ps1 을 쓰세요.${N}"; exit 1; fi
+fi
+say ''
+say "${Y}  · 설치 중 관리자 비밀번호(Mac 로그인 비밀번호)를 물을 수 있습니다. 안 보여도 정상입니다.${N}"
+say "${D}  · 이미 설치된 건 건너뛰니 여러 번 실행해도 괜찮습니다.${N}"
+[ "$DRYRUN" = 0 ] && say "${D}  · 기록: $LOG_FILE${N}"
+say ''
+load_brew >/dev/null 2>&1
+case ":$PATH:" in *":$LOCAL_BIN:"*) ;; *) [ -d "$LOCAL_BIN" ] && export PATH="$LOCAL_BIN:$PATH" ;; esac
+
+SELECTED=''
+CLAUDE_SETTINGS=0
+if [ -z "$ROLE" ]; then
+  say '  이 Mac 의 역할을 골라 주세요.'
+  say '    1. 기본 개발 도구만'
+  say '    2. 작업 PC  — 항상 켜 두고 에이전트가 실제로 도는 Mac (맥미니 등)'
+  say '    3. 조종 PC  — 원격으로 지시만 하는 Mac (노트북 등)'
+  say '    4. 직접 고르기'
+  while true; do printf '  번호: '; n=$(read_tty); case "$n" in 1) ROLE='기본'; break ;; 2) ROLE='작업PC'; break ;; 3) ROLE='조종PC'; break ;; 4) ROLE='직접'; break ;; esac; done
+fi
+log "역할: $ROLE"
+
+case "$ROLE" in
+  기본)   TITLE='기본 개발 도구만'; LIST="$STEPS_BASIC" ;;
+  작업PC) TITLE='작업 PC (항상 켜 두고 에이전트가 실제로 도는 Mac)'; LIST="$STEPS_WORK"; CLAUDE_SETTINGS=1 ;;
+  조종PC) TITLE='조종 PC (원격으로 지시만 하는 Mac)'; LIST="$STEPS_CONTROL" ;;
+  직접)   TITLE='직접 고르기'; LIST=''; CLAUDE_SETTINGS=1
+          say ''; say '  설치할 항목마다 y/n 을 눌러 주세요.'
+          for k in $ALL_KEYS; do ask_yn "$(field $k 1) — $(field $k 2)" "$(field $k 5)" && LIST="$LIST $k"; done ;;
+esac
+
+for k in $LIST; do
+  if [ "$(field $k 4)" = 1 ] && [ "$ROLE" != 직접 ] && [ "$DRYRUN" = 0 ]; then
+    say ''
+    if ask_yn "[선택] $(field $k 1) — 진행할까요? ($(field $k 2))" "$(field $k 5)"; then SELECTED="$SELECTED $k"; else add_result "$(field $k 1)" '건너뜀' '선택 안 함'; fi
+  else SELECTED="$SELECTED $k"; fi
+done
+
+TOTAL=0; for k in $SELECTED; do TOTAL=$((TOTAL+1)); done
+say ''
+say "${G}  ── 역할: $TITLE · 할 일 $TOTAL 가지 ──${N}"
+i=0
+for k in $SELECTED; do
+  i=$((i+1)); tags=''
+  [ "$(field $k 3)" = 1 ] && tags="$tags, 관리자 비밀번호"
+  [ "$(field $k 4)" = 1 ] && tags="$tags, 선택·기본 $([ "$(field $k 5)" = y ] && echo 예 || echo 아니오)"
+  [ -n "$(field $k 6)" ] && tags="$tags, 물어봄"
+  check "$k" && tags="$tags, 이미 있음"
+  [ -n "$tags" ] && tags=" [${tags#, }]"
+  printf '   %2d. %s%s\n' "$i" "$(field $k 1)" "$tags"
+  printf '       %s%s%s\n' "$D" "$(field $k 2)" "$N"
+done
+[ "$CLAUDE_SETTINGS" = 1 ] && say '   +  Claude Code 전역 설정 (bypass, 개발 서버 규칙) — 따로 묻고 기본값은 "아니오"'
+say ''
+if [ "$DRYRUN" = 0 ]; then
+  printf '  시작하려면 Enter, 그만두려면 n '; go=$(read_tty)
+  case "$go" in n|N|no|아니*) say '  그만둡니다.'; exit 0 ;; esac
+fi
+
+i=0
+for k in $SELECTED; do
+  i=$((i+1)); name=$(field $k 1)
+  say ''
+  say "${C}  [$i/$TOTAL] $name $([ "$DRYRUN" = 1 ] && echo '— 할 일' || echo '진행 중...')${N}"
+  info "$(field $k 2)"
+  [ "$(field $k 3)" = 1 ] && info '※ 이 단계는 관리자 비밀번호(Mac 로그인 비밀번호)가 필요할 수 있습니다.'
+  if check "$k"; then skip '이미 있습니다. 건너뜁니다.'; add_result "$name" '이미 있음'; continue; fi
+  if [ "$(field $k 4)" = 1 ] && [ "$DRYRUN" = 1 ]; then
+    ask_yn "[선택] $name — 진행할까요?" "$(field $k 5)" || { add_result "$name" '건너뜀' '기본값 아니오'; continue; }
+  fi
+  q=$(field $k 6)
+  if [ -n "$q" ]; then ask_yn "$q" "$(field $k 5)" || { skip '건너뜁니다.'; add_result "$name" '건너뜀' '선택 안 함'; continue; }; fi
+  [ "$DRYRUN" = 1 ] && { add_result "$name" '미리보기'; continue; }
+  run "$k"; rc=$?
+  case $rc in
+    0)  ok '완료'; add_result "$name" '설치됨' ;;
+    10) skip '이미 설치돼 있었습니다.'; add_result "$name" '이미 있음' ;;
+    11) skip '건너뜁니다.'; add_result "$name" '건너뜀' ;;
+    12) add_result "$name" '안내함' '직접 할 일 있음 (위 안내 참고)' ;;
+    *)  bad "${ERR:-알 수 없는 오류}"; add_result "$name" '실패' "${ERR:-}" ;;
+  esac
+done
+
+if [ "$CLAUDE_SETTINGS" = 1 ]; then
+  say ''; say "${C}  [+] Claude Code 전역 설정 (선택)${N}"
+  claude_bypass
+  claude_dev_rule
+fi
+
+say ''
+say "${G}  ═══════════════ 결과 ═══════════════${N}"
+fails=0
+for idx in "${!RES_N[@]}"; do
+  printf '   %-30s %-8s %s\n' "${RES_N[$idx]}" "${RES_S[$idx]}" "${RES_M[$idx]}"
+  log "표: ${RES_N[$idx]} | ${RES_S[$idx]} | ${RES_M[$idx]}"
+  [ "${RES_S[$idx]}" = '실패' ] && fails=$((fails+1))
+done
+[ $fails -gt 0 ] && say "${R}  실패 $fails 건 — 위 내용과 기록 파일을 확인하세요.${N}"
+say ''
+say "${G}  다음에 할 일${N}"
+case " $SELECTED " in *' claude '*) say '   · 새 터미널 창에서 claude 를 실행해 로그인하세요.' ;; esac
+case " $SELECTED " in *' herdr '*) say '   · Herdr 를 열고 Spaces 옆 + (또는 단축키) 로 Space 를 만든 뒤 cd 프로젝트폴더 → claude' ;; esac
+if [ "$ROLE" = 작업PC ]; then
+  say "   · 이 Mac 주소: $([ -n "${TS_IP:-}" ] && echo "$(id -un)@$TS_IP" || echo '(Tailscale 로그인 후 tailscale ip -4)') — 조종 PC 설치 때 필요합니다."
+  say '   · 휴대폰 Herdr 앱의 키는 데스크탑 [SSH 키 등록.command] 로 등록하세요.'
+  say '   · macOS 방화벽이 켜져 있으면, 개발 서버를 처음 띄울 때 뜨는 「들어오는 연결 허용」 창에서 [허용].'
+fi
+[ "$ROLE" = 조종PC ] && say '   · Herdr 열기 → Add a machine → 사용자@100.x.x.x → Add'
+say '   · 자세한 사용법과 문제 해결: 사용설명서.md (github.com/Hoya101/hoyakit)'
+[ "$DRYRUN" = 0 ] && say "${D}   · 기록 파일: $LOG_FILE${N}"
+say "${Y}   · 새로 깐 프로그램은 터미널 창을 새로 열어야 인식됩니다.${N}"
+say ''
