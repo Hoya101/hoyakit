@@ -7,6 +7,7 @@
   옵션
     -Role 작업PC | 조종PC | 기본   메뉴 없이 바로 그 역할로 실행
     -DryRun                       아무것도 설치·변경하지 않고 할 일만 보여 줌
+    -Login                        설치는 건너뛰고 계정 로그인 → 작동 확인 → 프로그램 열기만 함
     -ExportKeyHelper 경로          키등록.ps1 을 그 경로로 저장만 하고 끝냄(개발용)
 
   하지 않는 것: 되돌릴 수 없는 시스템 설정 변경, 비밀번호·토큰 입력받기/저장, 동의 없는 bypass 설정,
@@ -18,6 +19,7 @@ param(
     [ValidateSet('', '작업PC', '조종PC', '기본')]
     [string]$Role = '',
     [switch]$DryRun,
+    [switch]$Login,
     [string]$ExportKeyHelper = ''
 )
 
@@ -325,7 +327,8 @@ function Install-SupabaseCli {
 function Invoke-ChildPs([string]$Command) {
     # 새 창과 같은 조건(새 PATH)으로 확인하려고 별도 파워셸에서 실행한다
     Update-SessionPath
-    $o = & powershell.exe -NoProfile -ExecutionPolicy Bypass -Command $Command 2>&1 | Out-String
+    $ErrorActionPreference = 'Continue'   # 오류 줄(stderr)로 버전을 찍는 도구가 있어서
+    $o = & powershell.exe -NoProfile -ExecutionPolicy Bypass -Command $Command 2>&1 | ForEach-Object { "$_" } | Out-String
     return @{ Code = $LASTEXITCODE; Out = $o.Trim() }
 }
 
@@ -647,6 +650,120 @@ function Add-ClaudeDevRule {
 }
 
 # ═══════════════════════════════════════════════════════════════
+#  계정 로그인 — 깔린 도구만, 아직 로그인 안 된 것만 묻는다.
+#  로그인은 각 도구의 공식 명령(브라우저 승인)으로 하고, 설치기는 비밀번호·토큰을 보지 않는다.
+# ═══════════════════════════════════════════════════════════════
+function Test-QuietExit([string]$Exe, [string[]]$Arguments) {
+    # 입력을 비워(파이프) 실행해 로그인 화면이 저절로 뜨지 않게 한다. 종료 코드 0 이면 로그인된 것.
+    # 도구가 안내 글을 오류 줄로 찍어도 멈추지 않게 이 안에서만 오류 처리를 느슨하게 한다
+    $ErrorActionPreference = 'Continue'
+    try { $null | & $Exe @Arguments *> $null; return ($LASTEXITCODE -eq 0) } catch { return $false }
+}
+$Logins = [ordered]@{
+    claude   = @{ Name = 'Claude Code'; Exe = 'claude'; Hint = '브라우저가 열리면 Claude 계정으로 로그인 → 승인. 코드가 나오면 창에 붙여 넣고 Enter.'
+                  Test = { ((& claude auth status 2>$null | Out-String) -match '"loggedIn"\s*:\s*true') }
+                  Run  = { & claude auth login } }
+    github   = @{ Name = 'GitHub'; Exe = 'gh'; Hint = '8자리 코드가 나오면(자동 복사됨) Enter → 브라우저에 붙여 넣고(Ctrl+V) 승인.'
+                  Test = { Test-QuietExit 'gh' @('auth', 'status', '--hostname', 'github.com') }
+                  Run  = { & gh auth login --hostname github.com --git-protocol https --web --clipboard } }
+    vercel   = @{ Name = 'Vercel'; Exe = 'vercel'; Hint = '브라우저가 열리면 Continue with GitHub 등으로 로그인 → 승인.'
+                  Test = { Test-QuietExit 'vercel.cmd' @('whoami') }
+                  Run  = { & vercel.cmd login } }
+    supabase = @{ Name = 'Supabase'; Exe = 'supabase'; Hint = 'Enter → 브라우저에서 로그인 → 나온 확인 코드를 복사해 이 창에 붙여 넣고 Enter.'
+                  Test = { Test-QuietExit 'supabase' @('projects', 'list') }
+                  Run  = { & supabase login } }
+    codex    = @{ Name = 'Codex (ChatGPT)'; Exe = 'codex'; Hint = '브라우저가 열리면 ChatGPT 계정으로 로그인.'
+                  Test = { Test-Path (Join-Path $(if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE '.codex' }) 'auth.json') }
+                  Run  = { & codex login } }
+}
+
+function Set-GitIdentityFromGitHub {
+    $ErrorActionPreference = 'Continue'
+    # git 커밋에 남는 이름·이메일이 비어 있을 때만 GitHub 계정으로 채운다 (이메일은 GitHub 가 주는 비공개용 주소)
+    if (-not (Test-Cmd 'git')) { return }
+    if ((git config --global --get user.name) -and (git config --global --get user.email)) { return }
+    if ($DryRun) { Say-Info '(할 일) git 이름·이메일이 비어 있으면 GitHub 계정 이름과 noreply 주소로 채움'; return }
+    $login = (& gh api user --jq .login 2>$null | Out-String).Trim()
+    $id = (& gh api user --jq .id 2>$null | Out-String).Trim()
+    if ($login -notmatch '^[\w\-]+$' -or $id -notmatch '^\d+$') { Say-Warn 'GitHub 계정 정보를 읽지 못해 git 이름 설정은 건너뜁니다.'; return }
+    if (-not (git config --global --get user.name)) { git config --global user.name $login }
+    if (-not (git config --global --get user.email)) { git config --global user.email "$id+$login@users.noreply.github.com" }
+    Say-Ok "git 이름·이메일을 GitHub 계정($login)으로 맞췄습니다."
+}
+
+function Invoke-AccountLogins {
+    $ErrorActionPreference = 'Continue'   # 로그인 도구들이 안내를 오류 줄로 찍어도 멈추지 않게
+    Say ''
+    Say '  ── 계정 로그인 ──' 'Green'
+    Say-Info '깔린 도구 중 아직 로그인 안 된 것만 묻습니다. 나중에 하려면 -Login 옵션으로 다시 실행하세요.'
+    Update-SessionPath
+    $any = $false
+    foreach ($k in $Logins.Keys) {
+        $l = $Logins[$k]
+        if (-not (Test-Cmd $l.Exe)) { continue }
+        $any = $true
+        $label = "로그인: $($l.Name)"
+        $ok = $false; try { $ok = [bool](& $l.Test) } catch { Write-Log "로그인 확인 실패: $($l.Name) — $($_.Exception.Message)" }
+        if ($ok) {
+            Say-Skip "$($l.Name) — 이미 로그인돼 있습니다."
+            if ($k -eq 'github') { Set-GitIdentityFromGitHub }
+            Add-Result $label '이미 있음' ''; continue
+        }
+        Say ''
+        if (-not (Ask-YesNo "$($l.Name) 에 로그인할까요?" $true)) { Add-Result $label '건너뜀' '나중에 -Login'; continue }
+        if ($DryRun) { Add-Result $label '미리보기' ''; continue }
+        Say-Info $l.Hint
+        try {
+            & $l.Run | Out-Host
+            Update-SessionPath
+            if (& $l.Test) {
+                Say-Ok "$($l.Name) 로그인 완료"
+                if ($k -eq 'github') { [void](& gh auth setup-git 2>&1); Set-GitIdentityFromGitHub }
+                Add-Result $label '설치됨' '로그인 완료'
+            } else { Say-Warn "$($l.Name) 로그인이 확인되지 않습니다."; Add-Result $label '실패' '로그인 확인 안 됨 — -Login 으로 다시' }
+        } catch { Say-Fail $_.Exception.Message; Add-Result $label '실패' $_.Exception.Message }
+    }
+    if (-not $any) { Say-Skip '로그인할 도구가 없습니다.' }
+}
+
+# ═══════════════════════════════════════════════════════════════
+#  작동 확인 + 띄우기 — 새 창과 같은 조건에서 버전을 찍어 보고, 화면 프로그램을 연다
+# ═══════════════════════════════════════════════════════════════
+function Test-AllWorking {
+    Say ''
+    Say '  ── 작동 확인 ──' 'Green'
+    $checks = [ordered]@{ 'Git' = 'git --version'; 'Node.js' = 'node --version'; 'GitHub CLI' = 'gh --version'
+        'Python' = 'py -3.12 --version'; 'Vercel CLI' = 'vercel --version'; 'Supabase CLI' = 'supabase --version'
+        'Claude Code' = 'claude --version'; 'Codex' = 'codex --version'; 'Herdr (hc)' = 'hc --help'; 'Tailscale' = 'tailscale version' }
+    Update-SessionPath
+    foreach ($n in $checks.Keys) {
+        $exe = ($checks[$n] -split ' ')[0]
+        if (-not (Test-Cmd $exe)) { continue }
+        if ($DryRun) { Say-Info "(할 일) $($checks[$n])"; continue }
+        $r = Invoke-ChildPs $checks[$n]
+        $first = (($r.Out -split "`n") | Where-Object { $_.Trim() } | Select-Object -First 1)
+        if ($r.Code -eq 0) { Say-Ok ("{0,-13} {1}" -f $n, $(if ($exe -eq 'hc') { '작동함' } else { "$first".Trim() })) }
+        else { Say-Fail "$n — 실행되지 않습니다: $("$first".Trim())"; Add-Result "작동 확인: $n" '실패' "$("$first".Trim())" }
+    }
+}
+
+function Open-Apps {
+    $apps = @()
+    $herdr = Join-Path $env:LOCALAPPDATA 'Programs\herdr-app\herdr-app.exe'
+    if (Test-Path $herdr) { $apps += @{ Name = 'Herdr'; Path = $herdr } }
+    $code = Join-Path $env:LOCALAPPDATA 'Programs\Microsoft VS Code\Code.exe'
+    if (-not (Test-Path $code)) { $code = Join-Path $env:ProgramFiles 'Microsoft VS Code\Code.exe' }
+    if (Test-Path $code) { $apps += @{ Name = 'VS Code'; Path = $code } }
+    if (-not $apps) { return }
+    Say ''
+    if (-not (Ask-YesNo "$(($apps | ForEach-Object { $_.Name }) -join ' · ') 을(를) 지금 열까요?" $true)) { return }
+    if ($DryRun) { return }
+    foreach ($a in $apps) {
+        try { Start-Process -FilePath $a.Path; Say-Ok "$($a.Name) 를 열었습니다." } catch { Say-Warn "$($a.Name) 열기 실패: $($_.Exception.Message)" }
+    }
+}
+
+# ═══════════════════════════════════════════════════════════════
 #  역할별 순서
 # ═══════════════════════════════════════════════════════════════
 $BasicKeys = @('git', 'node', 'gh', 'vscode', 'python', 'vercel', 'supabase', 'claude', 'codex')
@@ -677,6 +794,17 @@ if (-not $DryRun) { Say "  · 기록: $LogFile" 'Gray' }
 Say ''
 
 if ([Environment]::Is64BitOperatingSystem -eq $false) { Say-Fail '64비트 윈도우에서만 동작합니다.'; return }
+
+if ($Login) {
+    Invoke-AccountLogins
+    Test-AllWorking
+    Open-Apps
+    Say ''
+    Say '  ═══════════════ 결과 ═══════════════' 'Green'
+    $t = $Results | Format-Table -AutoSize -Wrap | Out-String; Write-Host $t; Write-Log $t
+    if (-not $DryRun) { [void](Read-Host '  Enter 를 누르면 끝납니다') }
+    return
+}
 
 # 역할 고르기
 $selected = @()
@@ -784,6 +912,11 @@ try {
     Set-QuickEdit $true
 }
 
+# 설치가 끝나면: 로그인 → 작동 확인 → 프로그램 열기 (코드 붙여넣기가 되게 빠른 편집을 되돌린 뒤에 한다)
+Invoke-AccountLogins
+Test-AllWorking
+Open-Apps
+
 # 결과
 Say ''
 Say '  ═══════════════ 결과 ═══════════════' 'Green'
@@ -794,7 +927,7 @@ $fails = @($Results | Where-Object { $_.결과 -eq '실패' })
 if ($fails) { Say "  실패 $($fails.Count) 건 — 위 '내용' 칸과 기록 파일을 확인하세요." 'Red' }
 
 Say '  다음에 할 일' 'Green'
-if ($selected -contains 'claude') { Say '   · 새 파워셸 창에서 claude 를 실행해 로그인하세요.' }
+if (@($Results | Where-Object { $_.항목 -like '로그인:*' -and $_.결과 -in @('건너뜀', '실패') })) { Say '   · 로그인 못 한 게 있으면 나중에 같은 명령 끝에 -Login 을 붙여 다시 실행하세요.' }
 if ($selected -contains 'herdr') { Say '   · Herdr 를 열고 Spaces 옆 + (또는 Ctrl+Shift+N) 로 Space 를 만든 뒤 cd 프로젝트폴더 → claude' }
 if ($RoleKey -eq '작업PC') {
     $ip = $script:Answers.TailscaleIp

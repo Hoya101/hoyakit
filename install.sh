@@ -8,6 +8,7 @@
 #  옵션
 #    --role 작업PC | 조종PC | 기본   메뉴 없이 바로 그 역할로 실행 (work / control / basic 도 됨)
 #    --dry-run                      아무것도 설치·변경하지 않고 할 일만 보여 줌
+#    --login                        설치는 건너뛰고 계정 로그인 → 작동 확인 → 프로그램 열기만 함
 #
 #  하지 않는 것: 되돌릴 수 없는 시스템 설정 변경, 비밀번호·토큰 입력받기/저장(관리자 비밀번호는
 #               macOS 의 sudo 가 직접 묻는다), 동의 없는 bypass 설정, 외부로 정보 전송.
@@ -31,12 +32,13 @@ STAMP=$(date +%Y%m%d_%H%M%S)
 LOG_FILE="$LOG_DIR/설치_$STAMP.log"
 LOCAL_BIN="$HOME/.local/bin"
 
-ROLE=''; DRYRUN=0
+ROLE=''; DRYRUN=0; LOGIN_ONLY=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --role) if [ $# -ge 2 ]; then ROLE="$2"; shift 2; else ROLE=''; shift; fi ;;
     --role=*) ROLE="${1#--role=}"; shift ;;
     --dry-run|-n) DRYRUN=1; shift ;;
+    --login) LOGIN_ONLY=1; shift ;;
     -h|--help) sed -n '2,15p' "$0" 2>/dev/null; exit 0 ;;
     *) echo "모르는 옵션: $1"; exit 2 ;;
   esac
@@ -431,6 +433,141 @@ claude_dev_rule() {
   ok "추가: $f"; add_result '개발 서버 원격 확인 규칙' '설치됨' "$ip"
 }
 
+# ═══ 계정 로그인 — 깔린 도구만, 아직 로그인 안 된 것만 묻는다 ═══
+#  로그인은 각 도구의 공식 명령(브라우저 승인)으로 하고, 설치기는 비밀번호·토큰을 보지 않는다.
+LOGIN_KEYS='claude github vercel supabase codex'
+login_name() { case "$1" in claude) echo 'Claude Code' ;; github) echo 'GitHub' ;; vercel) echo 'Vercel' ;; supabase) echo 'Supabase' ;; codex) echo 'Codex (ChatGPT)' ;; esac; }
+login_exe()  { case "$1" in github) echo gh ;; *) echo "$1" ;; esac; }
+login_hint() {
+  case "$1" in
+    claude)   echo '브라우저가 열리면 Claude 계정으로 로그인 → 승인. 코드가 나오면 창에 붙여 넣고 Enter.' ;;
+    github)   echo '8자리 코드가 나오면(자동 복사됨) Enter → 브라우저에 붙여 넣고(⌘+V) 승인.' ;;
+    vercel)   echo '브라우저가 열리면 Continue with GitHub 등으로 로그인 → 승인.' ;;
+    supabase) echo 'Enter → 브라우저에서 로그인 → 나온 확인 코드를 복사해 이 창에 붙여 넣고 Enter.' ;;
+    codex)    echo '브라우저가 열리면 ChatGPT 계정으로 로그인.' ;;
+  esac
+}
+# 로그인돼 있으면 0 — 입력을 비워(</dev/null) 로그인 화면이 저절로 뜨지 않게 한다
+login_test() {
+  case "$1" in
+    claude)   claude auth status </dev/null 2>/dev/null | grep -q '"loggedIn": *true' ;;
+    github)   gh auth status --hostname github.com </dev/null >/dev/null 2>&1 ;;
+    vercel)   vercel whoami </dev/null >/dev/null 2>&1 ;;
+    supabase) supabase projects list </dev/null >/dev/null 2>&1 ;;
+    codex)    [ -f "${CODEX_HOME:-$HOME/.codex}/auth.json" ] ;;
+  esac
+}
+login_run() {
+  case "$1" in
+    claude)   claude auth login </dev/tty ;;
+    github)   gh auth login --hostname github.com --git-protocol https --web --clipboard </dev/tty ;;
+    vercel)   vercel login </dev/tty ;;
+    supabase) supabase login </dev/tty ;;
+    codex)    codex login </dev/tty ;;
+  esac
+}
+git_identity_from_github() {
+  # git 커밋에 남는 이름·이메일이 비어 있을 때만 GitHub 계정으로 채운다 (이메일은 GitHub 가 주는 비공개용 주소)
+  have git || return 0
+  [ -n "$(git config --global --get user.name)" ] && [ -n "$(git config --global --get user.email)" ] && return 0
+  [ "$DRYRUN" = 1 ] && { info '(할 일) git 이름·이메일이 비어 있으면 GitHub 계정 이름과 noreply 주소로 채움'; return 0; }
+  local login id
+  login=$(gh api user --jq .login 2>/dev/null); id=$(gh api user --jq .id 2>/dev/null)
+  case "$login" in ''|*[!A-Za-z0-9-]*) warn 'GitHub 계정 정보를 읽지 못해 git 이름 설정은 건너뜁니다.'; return 0 ;; esac
+  case "$id" in ''|*[!0-9]*) warn 'GitHub 계정 정보를 읽지 못해 git 이름 설정은 건너뜁니다.'; return 0 ;; esac
+  [ -n "$(git config --global --get user.name)" ] || git config --global user.name "$login"
+  [ -n "$(git config --global --get user.email)" ] || git config --global user.email "$id+$login@users.noreply.github.com"
+  ok "git 이름·이메일을 GitHub 계정($login)으로 맞췄습니다."
+}
+account_logins() {
+  local k name label any=0
+  say ''; say "${G}  ── 계정 로그인 ──${N}"
+  info '깔린 도구 중 아직 로그인 안 된 것만 묻습니다. 나중에 하려면 --login 옵션으로 다시 실행하세요.'
+  load_brew >/dev/null 2>&1
+  for k in $LOGIN_KEYS; do
+    have "$(login_exe $k)" || continue
+    any=1; name=$(login_name $k); label="로그인: $name"
+    if login_test $k; then
+      skip "$name — 이미 로그인돼 있습니다."
+      [ $k = github ] && git_identity_from_github
+      add_result "$label" '이미 있음'; continue
+    fi
+    say ''
+    ask_yn "$name 에 로그인할까요?" y || { add_result "$label" '건너뜀' '나중에 --login'; continue; }
+    [ "$DRYRUN" = 1 ] && { add_result "$label" '미리보기'; continue; }
+    info "$(login_hint $k)"
+    login_run $k
+    if login_test $k; then
+      ok "$name 로그인 완료"
+      [ $k = github ] && { gh auth setup-git >/dev/null 2>&1; git_identity_from_github; }
+      add_result "$label" '설치됨' '로그인 완료'
+    else
+      warn "$name 로그인이 확인되지 않습니다."; add_result "$label" '실패' '로그인 확인 안 됨 — --login 으로 다시'
+    fi
+  done
+  [ $any = 1 ] || skip '로그인할 도구가 없습니다.'
+}
+
+# ═══ 작동 확인 + 띄우기 ═══
+test_all_working() {
+  local line n cmd exe out
+  say ''; say "${G}  ── 작동 확인 ──${N}"
+  load_brew >/dev/null 2>&1
+  while IFS='^' read -r n cmd; do
+    [ -n "$n" ] || continue
+    exe=${cmd%% *}
+    have "$exe" || continue
+    [ "$DRYRUN" = 1 ] && { info "(할 일) $cmd"; continue; }
+    if out=$($cmd </dev/null 2>&1); then
+      [ "$exe" = hc ] && out='작동함'
+      ok "$(printf '%-13s %s' "$n" "$(printf '%s\n' "$out" | sed '/^[[:space:]]*$/d' | head -1)")"
+    else
+      bad "$n — 실행되지 않습니다: $(printf '%s\n' "$out" | head -1)"; add_result "작동 확인: $n" '실패' "$(printf '%s\n' "$out" | head -1)"
+    fi
+  done <<'LIST'
+Git^git --version
+Node.js^node --version
+GitHub CLI^gh --version
+Python^python3.12 --version
+Vercel CLI^vercel --version
+Supabase CLI^supabase --version
+Claude Code^claude --version
+Codex^codex --version
+Herdr (hc)^hc --help
+LIST
+  local t; t=$(ts_cli)
+  if [ -n "$t" ]; then
+    [ "$DRYRUN" = 1 ] && info '(할 일) tailscale version' || ok "$(printf '%-13s %s' Tailscale "$("$t" version 2>/dev/null | head -1)")"
+  fi
+}
+open_apps() {
+  local names='' herdr='' code=''
+  [ -d "$HOME/Applications/Herdr.app" ] && herdr="$HOME/Applications/Herdr.app"
+  [ -z "$herdr" ] && [ -d /Applications/Herdr.app ] && herdr=/Applications/Herdr.app
+  [ -d '/Applications/Visual Studio Code.app' ] && code='/Applications/Visual Studio Code.app'
+  [ -n "$herdr" ] && names='Herdr'
+  [ -n "$code" ] && names="${names:+$names · }VS Code"
+  [ -n "$names" ] || return 0
+  say ''
+  ask_yn "$names 을(를) 지금 열까요?" y || return 0
+  [ "$DRYRUN" = 1 ] && return 0
+  [ -n "$herdr" ] && { open "$herdr" && ok 'Herdr 를 열었습니다.' || warn 'Herdr 열기 실패'; }
+  [ -n "$code" ] && { open "$code" && ok 'VS Code 를 열었습니다.' || warn 'VS Code 열기 실패'; }
+  return 0
+}
+show_results() {
+  say ''
+  say "${G}  ═══════════════ 결과 ═══════════════${N}"
+  fails=0
+  for idx in "${!RES_N[@]}"; do
+    printf '   %-30s %-8s %s\n' "${RES_N[$idx]}" "${RES_S[$idx]}" "${RES_M[$idx]}"
+    log "표: ${RES_N[$idx]} | ${RES_S[$idx]} | ${RES_M[$idx]}"
+    [ "${RES_S[$idx]}" = '실패' ] && fails=$((fails+1))
+  done
+  [ $fails -gt 0 ] && say "${R}  실패 $fails 건 — 위 내용과 기록 파일을 확인하세요.${N}"
+  return 0
+}
+
 # ═══ 역할별 순서 ═══
 BASIC='clt brew git node gh vscode python vercel supabase claude codex'
 STEPS_BASIC="$BASIC"
@@ -455,6 +592,10 @@ say "${D}  · 이미 설치된 건 건너뛰니 여러 번 실행해도 괜찮�
 say ''
 load_brew >/dev/null 2>&1
 case ":$PATH:" in *":$LOCAL_BIN:"*) ;; *) [ -d "$LOCAL_BIN" ] && export PATH="$LOCAL_BIN:$PATH" ;; esac
+
+if [ "$LOGIN_ONLY" = 1 ]; then
+  account_logins; test_all_working; open_apps; show_results; say ''; exit 0
+fi
 
 SELECTED=''
 CLAUDE_SETTINGS=0
@@ -535,18 +676,13 @@ if [ "$CLAUDE_SETTINGS" = 1 ]; then
   claude_dev_rule
 fi
 
-say ''
-say "${G}  ═══════════════ 결과 ═══════════════${N}"
-fails=0
-for idx in "${!RES_N[@]}"; do
-  printf '   %-30s %-8s %s\n' "${RES_N[$idx]}" "${RES_S[$idx]}" "${RES_M[$idx]}"
-  log "표: ${RES_N[$idx]} | ${RES_S[$idx]} | ${RES_M[$idx]}"
-  [ "${RES_S[$idx]}" = '실패' ] && fails=$((fails+1))
-done
-[ $fails -gt 0 ] && say "${R}  실패 $fails 건 — 위 내용과 기록 파일을 확인하세요.${N}"
+account_logins
+test_all_working
+open_apps
+show_results
 say ''
 say "${G}  다음에 할 일${N}"
-case " $SELECTED " in *' claude '*) say '   · 새 터미널 창에서 claude 를 실행해 로그인하세요.' ;; esac
+for idx in "${!RES_N[@]}"; do case "${RES_N[$idx]}|${RES_S[$idx]}" in '로그인:'*'|건너뜀'|'로그인:'*'|실패') say '   · 로그인 못 한 게 있으면 나중에 같은 명령 끝에 -- --login 을 붙여 다시 실행하세요.'; break ;; esac; done
 case " $SELECTED " in *' herdr '*) say '   · Herdr 를 열고 Spaces 옆 + (또는 단축키) 로 Space 를 만든 뒤 cd 프로젝트폴더 → claude' ;; esac
 if [ "$ROLE" = 작업PC ]; then
   say "   · 이 Mac 주소: $([ -n "${TS_IP:-}" ] && echo "$(id -un)@$TS_IP" || echo '(Tailscale 로그인 후 tailscale ip -4)') — 조종 PC 설치 때 필요합니다."
