@@ -573,6 +573,57 @@ Add-Step @{ Key = 'sshtest'; Name = '비밀번호 없이 접속 테스트'; Desc
         throw "비밀번호 없이 접속되지 않습니다: $($o.Trim())"
     } }
 
+function Get-HcPath {
+    $c = Get-Command hc -ErrorAction SilentlyContinue
+    if ($c) { return $c.Source }
+    $p = Join-Path $env:LOCALAPPDATA 'Programs\herdr-core\hc.exe'
+    if (Test-Path $p) { return $p }
+    return $null
+}
+function Invoke-Hc([string[]]$HcArgs) {
+    $ErrorActionPreference = 'Continue'
+    $hc = Get-HcPath
+    if (-not $hc) { return @{ Code = -1; Out = 'hc 를 찾지 못했습니다' } }
+    $o = $null | & $hc @HcArgs 2>&1 | ForEach-Object { "$_" } | Out-String
+    return @{ Code = $LASTEXITCODE; Out = $o.Trim() }
+}
+
+Add-Step @{ Key = 'herdrcore'; Name = 'Herdr 서버 켜기'; Desc = 'hc server status → 꺼져 있으면 hc server start (다른 기기가 붙을 Herdr 본체)'
+    Check = { (Invoke-Hc @('server', 'status', '--json')).Code -eq 0 }
+    Run = {
+        if (-not (Get-HcPath)) { throw 'hc 가 없습니다. Herdr 를 먼저 설치하세요.' }
+        $r = Invoke-Hc @('server', 'start'); Write-Log $r.Out
+        $st = Invoke-Hc @('server', 'status', '--json')
+        if ($st.Code -ne 0) { throw "Herdr 서버가 켜지지 않습니다. $($r.Out)" }
+        Say-Ok 'Herdr 서버가 켜져 있습니다.'; 'OK'
+    } }
+
+Add-Step @{ Key = 'herdrmachine'; Name = 'Herdr 에 작업 PC 연결'; Desc = 'hc machine add 사용자@주소 --name work-pc → hc exec --on work-pc hostname 으로 확인'
+    Check = { $false }
+    Run = {
+        if (-not (Get-HcPath)) { throw 'hc 가 없습니다. Herdr 를 먼저 설치하세요.' }
+        $addr = Read-WorkAddress
+        if (-not $addr) { return 'SKIP' }
+        $name = 'work-pc'
+        $ls = Invoke-Hc @('machine', 'ls', '--json')
+        $have = $false
+        try { $have = [bool](@(($ls.Out | ConvertFrom-Json).machines) | Where-Object { $_.name -eq $name }) } catch {}
+        if ($have) { Say-Skip "Herdr 에 '$name' 가 이미 있습니다." }
+        else {
+            Say-Info "Herdr 에 '$name' ($addr) 를 추가합니다. 작업 PC 에 hc 가 없으면 복사할지 물어요 → y"
+            $hc = Get-HcPath
+            & $hc machine add $addr --name $name | Out-Host
+            if ($LASTEXITCODE -ne 0) { throw "hc machine add 가 실패했습니다 (코드 $LASTEXITCODE). 키 등록·접속 테스트가 먼저 성공해야 합니다." }
+        }
+        $t = Invoke-Hc @('exec', '--on', $name, '--timeout', '30', 'hostname')
+        Write-Log $t.Out
+        if ($t.Code -ne 0) { throw "작업 PC 에 명령이 전달되지 않습니다: $($t.Out)" }
+        Say-Ok "작업 PC 연결 확인 → $($t.Out)"
+        Say-Info "Herdr 앱 왼쪽 목록에 '$name' 가 보이면 끝입니다."
+        if ($have) { return 'ALREADY' }
+        'OK'
+    } }
+
 function Read-WorkAddress {
     if ($script:Answers.ContainsKey('WorkAddr')) { return $script:Answers.WorkAddr }
     if ($DryRun) { Say-Info '(물어봄) 작업 PC 주소 예) kim@100.101.102.103'; $script:Answers.WorkAddr = 'user@100.x.x.x'; return $script:Answers.WorkAddr }
@@ -770,9 +821,9 @@ $BasicKeys = @('git', 'node', 'gh', 'vscode', 'python', 'vercel', 'supabase', 'c
 $Roles = [ordered]@{
     '기본'   = @{ Title = '기본 개발 도구만'; Steps = $BasicKeys; ClaudeSettings = $false }
     '작업PC' = @{ Title = '작업 PC (항상 켜 두고 에이전트가 실제로 도는 PC)'; ClaudeSettings = $true
-                  Steps = $BasicKeys + @('herdr', 'sleep', 'sshd', 'password', 'tailscale', 'tslogin', 'firewall', 'keyhelper') }
+                  Steps = $BasicKeys + @('herdr', 'herdrcore', 'sleep', 'sshd', 'password', 'tailscale', 'tslogin', 'firewall', 'keyhelper') }
     '조종PC' = @{ Title = '조종 PC (원격으로 지시만 하는 PC)'; ClaudeSettings = $false
-                  Steps = @('git', 'vscode', 'claude', 'tailscale', 'tslogin', 'herdr', 'sshkey', 'pubkey', 'remotekey', 'sshtest') }
+                  Steps = @('git', 'vscode', 'claude', 'tailscale', 'tslogin', 'herdr', 'sshkey', 'pubkey', 'remotekey', 'sshtest', 'herdrmachine') }
 }
 
 # ═══════════════════════════════════════════════════════════════
@@ -934,7 +985,7 @@ if ($RoleKey -eq '작업PC') {
     Say "   · 이 PC 주소: $(if($ip){"$env:USERNAME@$ip"}else{'(Tailscale 로그인 후 tailscale ip -4)'}) — 조종 PC 설치 때 필요합니다."
     Say '   · 휴대폰 Herdr 앱의 키는 바탕화면 [SSH 키 등록] 으로 등록하세요.'
 }
-if ($RoleKey -eq '조종PC') { Say '   · Herdr 열기 → Add a machine → 사용자@100.x.x.x → Add' }
+if ($RoleKey -eq '조종PC') { Say "   · Herdr 를 열면 왼쪽에 'work-pc'(작업 PC) 가 보여요. 안 보이면 Add a machine → 사용자@100.x.x.x → Add" }
 Say '   · 자세한 사용법과 문제 해결: 사용설명서.md'
 if (-not $DryRun) { Say "   · 기록 파일: $LogFile" 'Gray' }
 Say '   · 새로 깐 프로그램은 창을 새로 열어야 인식됩니다.' 'Yellow'

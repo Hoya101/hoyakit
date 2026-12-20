@@ -218,6 +218,8 @@ meta() {
     pubkey)    echo "공개 키 보여주기 + 복사^id_ed25519.pub 를 화면에 보여 주고 클립보드(pbcopy)에 복사^0^0^y^" ;;
     remotekey) echo "작업 PC 에 키 자동 등록^작업 PC 주소(사용자@100.x.x.x) 입력 → 비밀번호 로그인 한 번으로 등록 (윈도우·맥 모두)^0^1^y^" ;;
     sshtest)   echo "비밀번호 없이 접속 테스트^ssh -o BatchMode=yes 사용자@주소 \"echo ok\"^0^0^y^" ;;
+    herdrcore) echo "Herdr 서버 켜기^hc server status → 꺼져 있으면 hc server start (다른 기기가 붙을 Herdr 본체)^0^0^y^" ;;
+    herdrmachine) echo "Herdr 에 작업 PC 연결^hc machine add 사용자@주소 --name work-pc → hc exec --on work-pc hostname 으로 확인^0^0^y^" ;;
   esac
 }
 field() { meta "$1" | cut -d'^' -f"$2"; }
@@ -237,6 +239,7 @@ check() {
     claude)    have claude || [ -x "$LOCAL_BIN/claude" ] ;;
     codex)     have codex ;;
     herdr)     [ -d "$HOME/Applications/Herdr.app" ] || [ -d /Applications/Herdr.app ] ;;
+    herdrcore) have hc && hc server status --json </dev/null >/dev/null 2>&1 ;;
     remote)    have nc && nc -z -G 2 127.0.0.1 22 >/dev/null 2>&1 ;;
     tailscale) [ -d /Applications/Tailscale.app ] ;;
     sshkey)    [ -f "$HOME/.ssh/id_ed25519" ] ;;
@@ -361,6 +364,26 @@ run() {
       log "$o"
       printf '%s' "$o" | grep -q '^ok' && { ok '비밀번호 없이 접속됩니다.'; return 0; }
       ERR="비밀번호 없이 접속되지 않습니다: $o"; return 1 ;;
+    herdrcore)
+      have hc || { ERR='hc 가 없습니다. Herdr 를 먼저 설치하세요.'; return 1; }
+      local so; so=$(hc server start </dev/null 2>&1); log "$so"
+      hc server status --json </dev/null >/dev/null 2>&1 || { ERR="Herdr 서버가 켜지지 않습니다. $so"; return 1; }
+      ok 'Herdr 서버가 켜져 있습니다.' ;;
+    herdrmachine)
+      have hc || { ERR='hc 가 없습니다. Herdr 를 먼저 설치하세요.'; return 1; }
+      read_work_addr || return 11
+      local mname='work-pc' already=0 t
+      if hc machine ls --json </dev/null 2>/dev/null | grep -q "\"name\": *\"$mname\""; then
+        skip "Herdr 에 '$mname' 가 이미 있습니다."; already=1
+      else
+        info "Herdr 에 '$mname' ($WORK_ADDR) 를 추가합니다. 작업 PC 에 hc 가 없으면 복사할지 물어요 → y"
+        hc machine add "$WORK_ADDR" --name "$mname" </dev/tty || { ERR='hc machine add 가 실패했습니다. 키 등록·접속 테스트가 먼저 성공해야 합니다.'; return 1; }
+      fi
+      t=$(hc exec --on "$mname" --timeout 30 hostname </dev/null 2>&1) || { log "$t"; ERR="작업 PC 에 명령이 전달되지 않습니다: $t"; return 1; }
+      log "$t"
+      ok "작업 PC 연결 확인 → $t"
+      info "Herdr 앱 왼쪽 목록에 '$mname' 가 보이면 끝입니다."
+      [ $already = 1 ] && return 10 ;;
   esac
   return 0
 }
@@ -571,9 +594,9 @@ show_results() {
 # ═══ 역할별 순서 ═══
 BASIC='clt brew git node gh vscode python vercel supabase claude codex'
 STEPS_BASIC="$BASIC"
-STEPS_WORK="$BASIC herdr sleep remote tailscale tslogin keyhelper"
-STEPS_CONTROL='clt brew git vscode claude tailscale tslogin herdr sshkey pubkey remotekey sshtest'
-ALL_KEYS="$BASIC herdr sleep remote tailscale tslogin keyhelper sshkey pubkey remotekey sshtest"
+STEPS_WORK="$BASIC herdr herdrcore sleep remote tailscale tslogin keyhelper"
+STEPS_CONTROL='clt brew git vscode claude tailscale tslogin herdr sshkey pubkey remotekey sshtest herdrmachine'
+ALL_KEYS="$BASIC herdr herdrcore sleep remote tailscale tslogin keyhelper sshkey pubkey remotekey sshtest herdrmachine"
 
 # ═══ 시작 ═══
 clear 2>/dev/null
@@ -689,7 +712,7 @@ if [ "$ROLE" = 작업PC ]; then
   say '   · 휴대폰 Herdr 앱의 키는 데스크탑 [SSH 키 등록.command] 로 등록하세요.'
   say '   · macOS 방화벽이 켜져 있으면, 개발 서버를 처음 띄울 때 뜨는 「들어오는 연결 허용」 창에서 [허용].'
 fi
-[ "$ROLE" = 조종PC ] && say '   · Herdr 열기 → Add a machine → 사용자@100.x.x.x → Add'
+[ "$ROLE" = 조종PC ] && say "   · Herdr 를 열면 왼쪽에 'work-pc'(작업 PC) 가 보여요. 안 보이면 Add a machine → 사용자@100.x.x.x → Add"
 say '   · 자세한 사용법과 문제 해결: 사용설명서.md (github.com/Hoya101/hoyakit)'
 [ "$DRYRUN" = 0 ] && say "${D}   · 기록 파일: $LOG_FILE${N}"
 say "${Y}   · 새로 깐 프로그램은 터미널 창을 새로 열어야 인식됩니다.${N}"
