@@ -310,6 +310,15 @@ run() {
       local ip; ip=$(ts_ip)
       if [ -z "$ip" ]; then
         open -a Tailscale 2>/dev/null
+        local tsc; tsc=$(ts_cli)
+        if [ -n "$tsc" ]; then
+          sleep 3
+          info '로그인 화면을 브라우저로 엽니다. 모든 기기(작업 PC·조종 PC·휴대폰)에서 같은 계정으로 로그인하세요.'
+          "$tsc" login --timeout 10m 2>&1 | open_first_url
+          ip=$(ts_ip)
+        fi
+      fi
+      if [ -z "$ip" ]; then
         info '화면 위 메뉴 막대의 Tailscale 아이콘 → Log in 으로 로그인하세요.'
         info '모든 기기(작업 PC·조종 PC·휴대폰)에서 같은 계정으로 로그인해야 합니다.'
         wait_enter '로그인을 마쳤으면 Enter (건너뛰려면 그냥 Enter)'
@@ -463,12 +472,28 @@ login_name() { case "$1" in claude) echo 'Claude Code' ;; github) echo 'GitHub' 
 login_exe()  { case "$1" in github) echo gh ;; *) echo "$1" ;; esac; }
 login_hint() {
   case "$1" in
-    claude)   echo '브라우저가 열리면 Claude 계정으로 로그인 → 승인. 코드가 나오면 창에 붙여 넣고 Enter.' ;;
-    github)   echo '8자리 코드가 나오면(자동 복사됨) Enter → 브라우저에 붙여 넣고(⌘+V) 승인.' ;;
-    vercel)   echo '브라우저가 열리면 Continue with GitHub 등으로 로그인 → 승인.' ;;
-    supabase) echo 'Enter → 브라우저에서 로그인 → 나온 확인 코드를 복사해 이 창에 붙여 넣고 Enter.' ;;
-    codex)    echo '브라우저가 열리면 ChatGPT 계정으로 로그인.' ;;
+    claude)   echo '브라우저가 저절로 열려요 → Claude 계정으로 승인. 코드가 나오면 이 창에 붙여 넣고 Enter.' ;;
+    github)   echo '브라우저가 저절로 열려요 → 코드는 이미 복사돼 있으니 붙여 넣고(⌘+V) 승인.' ;;
+    vercel)   echo '브라우저가 저절로 열려요 → Continue with GitHub 등으로 로그인 → 승인.' ;;
+    supabase) echo 'Enter 한 번 → 브라우저가 열리면 로그인 → 나온 확인 코드를 이 창에 붙여 넣고 Enter. (Supabase 는 이 방식만 돼요)' ;;
+    codex)    echo '브라우저가 저절로 열려요 → ChatGPT 계정으로 로그인.' ;;
   esac
+}
+# 로그인 명령이 찍는 첫 https 주소를 브라우저로 대신 연다 (터미널에서 주소를 누를 필요 없게)
+open_first_url() {
+  local line u opened=0
+  while IFS= read -r line; do
+    line=$(printf '%s' "$line" | sed $'s/\x1b\\[[0-9;?]*[A-Za-z]//g')
+    printf '%s\n' "$line"
+    if [ $opened = 0 ]; then
+      u=$(printf '%s' "$line" | grep -oE 'https://[^[:space:]"<>]+' | head -1)
+      if [ -n "$u" ]; then
+        opened=1
+        if open "$u" >/dev/null 2>&1; then ok '브라우저를 열었습니다. 브라우저에서 승인하세요.'; else warn '브라우저를 못 열었습니다. 위 주소를 직접 여세요.'; fi
+      fi
+    fi
+  done
+  return 0
 }
 # 로그인돼 있으면 0 — 입력을 비워(</dev/null) 로그인 화면이 저절로 뜨지 않게 한다
 login_test() {
@@ -483,8 +508,8 @@ login_test() {
 login_run() {
   case "$1" in
     claude)   claude auth login </dev/tty ;;
-    github)   gh auth login --hostname github.com --git-protocol https --web --clipboard </dev/tty ;;
-    vercel)   vercel login </dev/tty ;;
+    github)   printf '\n' | gh auth login --hostname github.com --git-protocol https --web --clipboard 2>&1 | open_first_url ;;
+    vercel)   vercel login </dev/null 2>&1 | open_first_url ;;
     supabase) supabase login </dev/tty ;;
     codex)    codex login </dev/tty ;;
   esac

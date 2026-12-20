@@ -328,7 +328,7 @@ function Invoke-ChildPs([string]$Command) {
     # 새 창과 같은 조건(새 PATH)으로 확인하려고 별도 파워셸에서 실행한다
     Update-SessionPath
     $ErrorActionPreference = 'Continue'   # 오류 줄(stderr)로 버전을 찍는 도구가 있어서
-    $o = & powershell.exe -NoProfile -ExecutionPolicy Bypass -Command $Command 2>&1 | ForEach-Object { "$_" } | Out-String
+    $o = & powershell.exe -NoProfile -ExecutionPolicy Bypass -Command $Command 2>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { "$($_.TargetObject)" } else { "$_" } } | Out-String
     return @{ Code = $LASTEXITCODE; Out = $o.Trim() }
 }
 
@@ -469,10 +469,19 @@ Add-Step @{ Key = 'tailscale'; Name = 'Tailscale'; Desc = "winget $($WingetIds.t
     Check = { (Test-Cmd 'tailscale') -or (Test-Path (Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe')) }
     Run = { Install-Winget $WingetIds.tailscale } }
 
-Add-Step @{ Key = 'tslogin'; Name = 'Tailscale 로그인 + 100.x 주소'; Desc = '트레이 아이콘 → Log in 안내 → tailscale ip -4'
+Add-Step @{ Key = 'tslogin'; Name = 'Tailscale 로그인 + 100.x 주소'; Desc = 'tailscale login (로그인 화면을 브라우저로 열어 줌) → tailscale ip -4'
     Check = { $false }
     Run = {
         $ip = Get-TailscaleIp
+        if (-not $ip) {
+            $ts = Get-Command tailscale -ErrorAction SilentlyContinue
+            $tsExe = if ($ts) { $ts.Source } else { Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe' }
+            if (Test-Path $tsExe) {
+                Say-Info '로그인 화면을 브라우저로 엽니다. 모든 기기(작업 PC·조종 PC·휴대폰)에서 같은 계정으로 로그인하세요.'
+                Invoke-OpenFirstUrl { & $tsExe login --timeout 10m }
+                $ip = Get-TailscaleIp
+            }
+        }
         if (-not $ip) {
             Say-Info '화면 오른쪽 아래 트레이(^)의 Tailscale 아이콘 → Log in 을 눌러 로그인하세요.'
             Say-Info '모든 기기(작업 PC·조종 PC·휴대폰)에서 같은 계정으로 로그인해야 합니다.'
@@ -584,7 +593,7 @@ function Invoke-Hc([string[]]$HcArgs) {
     $ErrorActionPreference = 'Continue'
     $hc = Get-HcPath
     if (-not $hc) { return @{ Code = -1; Out = 'hc 를 찾지 못했습니다' } }
-    $o = $null | & $hc @HcArgs 2>&1 | ForEach-Object { "$_" } | Out-String
+    $o = $null | & $hc @HcArgs 2>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { "$($_.TargetObject)" } else { "$_" } } | Out-String
     return @{ Code = $LASTEXITCODE; Out = $o.Trim() }
 }
 
@@ -704,6 +713,28 @@ function Add-ClaudeDevRule {
 #  계정 로그인 — 깔린 도구만, 아직 로그인 안 된 것만 묻는다.
 #  로그인은 각 도구의 공식 명령(브라우저 승인)으로 하고, 설치기는 비밀번호·토큰을 보지 않는다.
 # ═══════════════════════════════════════════════════════════════
+function Invoke-OpenFirstUrl([scriptblock]$Cmd) {
+    # 로그인 명령이 찍는 첫 https 주소를 브라우저로 대신 연다 (터미널에서 주소를 누를 필요 없게)
+    $ErrorActionPreference = 'Continue'
+    $esc = [char]27
+    $script:UrlOpened = $false
+    & $Cmd 2>&1 | ForEach-Object {
+        $raw = if ($_ -is [System.Management.Automation.ErrorRecord]) { "$($_.TargetObject)" } else { "$_" }
+        $line = ($raw -replace "$esc\[[0-9;?]*[A-Za-z]", '' -replace "$esc\]8;;[^$esc]*$esc\\", '')
+        Write-Host $line
+        if (-not $script:UrlOpened -and $line -match '(https://[^\s"''<>]+)') {
+            $script:UrlOpened = $true
+            try { Start-Process $Matches[1]; Say-Ok '브라우저를 열었습니다. 브라우저에서 승인하세요.' } catch { Say-Warn '브라우저를 못 열었습니다. 위 주소를 직접 여세요.' }
+        }
+    }
+}
+function Start-InConsole([string]$Exe, [string[]]$ArgList) {
+    # 입출력을 가로채지 않고 이 창 그대로 실행 (코드 붙여넣기·Enter 가 되게)
+    $c = Get-Command $Exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $c) { throw "$Exe 를 찾지 못했습니다." }
+    $p = Start-Process -FilePath $c.Source -ArgumentList $ArgList -NoNewWindow -Wait -PassThru
+    return $p.ExitCode
+}
 function Test-QuietExit([string]$Exe, [string[]]$Arguments) {
     # 입력을 비워(파이프) 실행해 로그인 화면이 저절로 뜨지 않게 한다. 종료 코드 0 이면 로그인된 것.
     # 도구가 안내 글을 오류 줄로 찍어도 멈추지 않게 이 안에서만 오류 처리를 느슨하게 한다
@@ -711,21 +742,21 @@ function Test-QuietExit([string]$Exe, [string[]]$Arguments) {
     try { $null | & $Exe @Arguments *> $null; return ($LASTEXITCODE -eq 0) } catch { return $false }
 }
 $Logins = [ordered]@{
-    claude   = @{ Name = 'Claude Code'; Exe = 'claude'; Hint = '브라우저가 열리면 Claude 계정으로 로그인 → 승인. 코드가 나오면 창에 붙여 넣고 Enter.'
+    claude   = @{ Name = 'Claude Code'; Exe = 'claude'; Hint = '브라우저가 저절로 열려요 → Claude 계정으로 승인. 코드가 나오면 이 창에 붙여 넣고 Enter.'
                   Test = { ((& claude auth status 2>$null | Out-String) -match '"loggedIn"\s*:\s*true') }
-                  Run  = { & claude auth login } }
-    github   = @{ Name = 'GitHub'; Exe = 'gh'; Hint = '8자리 코드가 나오면(자동 복사됨) Enter → 브라우저에 붙여 넣고(Ctrl+V) 승인.'
+                  Run  = { [void](Start-InConsole 'claude' @('auth', 'login')) } }
+    github   = @{ Name = 'GitHub'; Exe = 'gh'; Hint = '브라우저가 저절로 열려요 → 코드는 이미 복사돼 있으니 붙여 넣고(Ctrl+V) 승인.'
                   Test = { Test-QuietExit 'gh' @('auth', 'status', '--hostname', 'github.com') }
-                  Run  = { & gh auth login --hostname github.com --git-protocol https --web --clipboard } }
-    vercel   = @{ Name = 'Vercel'; Exe = 'vercel'; Hint = '브라우저가 열리면 Continue with GitHub 등으로 로그인 → 승인.'
+                  Run  = { Invoke-OpenFirstUrl { "`n" | & gh auth login --hostname github.com --git-protocol https --web --clipboard } } }
+    vercel   = @{ Name = 'Vercel'; Exe = 'vercel'; Hint = '브라우저가 저절로 열려요 → Continue with GitHub 등으로 로그인 → 승인.'
                   Test = { Test-QuietExit 'vercel.cmd' @('whoami') }
-                  Run  = { & vercel.cmd login } }
-    supabase = @{ Name = 'Supabase'; Exe = 'supabase'; Hint = 'Enter → 브라우저에서 로그인 → 나온 확인 코드를 복사해 이 창에 붙여 넣고 Enter.'
+                  Run  = { Invoke-OpenFirstUrl { $null | & vercel.cmd login } } }
+    supabase = @{ Name = 'Supabase'; Exe = 'supabase'; Hint = 'Enter 한 번 → 브라우저가 열리면 로그인 → 나온 확인 코드를 이 창에 붙여 넣고 Enter. (Supabase 는 이 방식만 돼요)'
                   Test = { Test-QuietExit 'supabase' @('projects', 'list') }
-                  Run  = { & supabase login } }
-    codex    = @{ Name = 'Codex (ChatGPT)'; Exe = 'codex'; Hint = '브라우저가 열리면 ChatGPT 계정으로 로그인.'
+                  Run  = { [void](Start-InConsole 'supabase' @('login')) } }
+    codex    = @{ Name = 'Codex (ChatGPT)'; Exe = 'codex'; Hint = '브라우저가 저절로 열려요 → ChatGPT 계정으로 로그인.'
                   Test = { Test-Path (Join-Path $(if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE '.codex' }) 'auth.json') }
-                  Run  = { & codex login } }
+                  Run  = { [void](Start-InConsole 'codex' @('login')) } }
 }
 
 function Set-GitIdentityFromGitHub {
@@ -765,7 +796,7 @@ function Invoke-AccountLogins {
         if ($DryRun) { Add-Result $label '미리보기' ''; continue }
         Say-Info $l.Hint
         try {
-            & $l.Run | Out-Host
+            & $l.Run
             Update-SessionPath
             if (& $l.Test) {
                 Say-Ok "$($l.Name) 로그인 완료"
