@@ -207,6 +207,7 @@ meta() {
     vercel)    echo "Vercel CLI^npm i -g vercel — 웹사이트 배포 도구 (Node.js 필요)^0^1^y^" ;;
     supabase)  echo "Supabase CLI^brew install $F_SUPABASE (Supabase 공식 맥 설치 방법)^0^1^y^" ;;
     claude)    echo "Claude Code^공식 설치 명령: $CLAUDE_INSTALL_CMD^0^0^y^" ;;
+    shortcuts) echo "cc·cx 바로가기 (묻지 않고 실행)^~/.zshrc 별칭: cc = claude --dangerously-skip-permissions, cx = codex --dangerously-bypass-approvals-and-sandbox (주의: 확인 없이 실행. 그 두 줄을 지우면 원래대로)^0^1^n^" ;;
     codex)     echo "Codex^brew install --cask $C_CODEX (OpenAI 공식) — 확인 없이 실행하는 설정은 하지 않음^0^1^n^" ;;
     herdr)     echo "Herdr^공식 설치 명령: $HERDR_INSTALL_CMD (관리자 필요 없음)^0^0^y^" ;;
     sleep)     echo "잠자기 끄기 (전원 연결 시)^sudo pmset -c sleep 0 (화면 끄기는 그대로)^1^0^y^작업 PC 가 잠들면 에이전트가 멈춥니다. 전원 연결 상태의 잠자기를 끌까요?" ;;
@@ -238,6 +239,7 @@ check() {
     supabase)  have supabase ;;
     claude)    have claude || [ -x "$LOCAL_BIN/claude" ] ;;
     codex)     have codex ;;
+    shortcuts) { grep -qs "^alias cc=" "$HOME/.zshrc" || ! have claude; } && { grep -qs "^alias cx=" "$HOME/.zshrc" || ! have codex; } ;;
     herdr)     [ -d "$HOME/Applications/Herdr.app" ] || [ -d /Applications/Herdr.app ] ;;
     herdrcore) have hc && hc server status --json </dev/null >/dev/null 2>&1 ;;
     remote)    have nc && nc -z -G 2 127.0.0.1 22 >/dev/null 2>&1 ;;
@@ -270,6 +272,15 @@ run() {
     python)    brew_formula "$F_PYTHON" || return 1 ;;
     supabase)  brew_formula "$F_SUPABASE" || return 1 ;;
     codex)     brew_cask "$C_CODEX" || return 1 ;;
+    shortcuts)
+      # 맥의 cc 는 C 컴파일러라 파일로 덮지 않는다 — 내가 치는 zsh 창에서만 통하는 별칭으로 만든다
+      local made='' z="$HOME/.zshrc"
+      touch "$z"
+      if have claude && ! grep -qs '^alias cc=' "$z"; then printf '\n# 호야 설치기 — 묻지 않고 실행 (지우면 원래대로)\nalias cc='"'"'claude --dangerously-skip-permissions'"'"'\n' >> "$z"; made="$made cc"; fi
+      if have codex && ! grep -qs '^alias cx=' "$z"; then printf '\n# 호야 설치기 — 묻지 않고 실행 (지우면 원래대로)\nalias cx='"'"'codex --dangerously-bypass-approvals-and-sandbox'"'"'\n' >> "$z"; made="$made cx"; fi
+      [ -n "$made" ] || return 10
+      ok "만들었습니다:$made (~/.zshrc)"
+      info '새 터미널 창(VS Code 터미널 포함)부터 됩니다. 되돌리기: ~/.zshrc 에서 alias cc= · alias cx= 줄을 지우세요.' ;;
     tailscale) brew_cask "$C_TAILSCALE" || return 1 ;;
     vscode)
       local r=0 code
@@ -617,10 +628,10 @@ show_results() {
 }
 
 # ═══ 역할별 순서 ═══
-BASIC='clt brew git node gh vscode python vercel supabase claude codex'
+BASIC='clt brew git node gh vscode python vercel supabase claude codex shortcuts'
 STEPS_BASIC="$BASIC"
 STEPS_WORK="$BASIC herdr herdrcore sleep remote tailscale tslogin keyhelper"
-STEPS_CONTROL='clt brew git vscode claude tailscale tslogin herdr sshkey pubkey remotekey sshtest herdrmachine'
+STEPS_CONTROL='clt brew git vscode claude shortcuts tailscale tslogin herdr sshkey pubkey remotekey sshtest herdrmachine'
 ALL_KEYS="$BASIC herdr herdrcore sleep remote tailscale tslogin keyhelper sshkey pubkey remotekey sshtest herdrmachine"
 
 # ═══ 시작 ═══

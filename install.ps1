@@ -11,7 +11,7 @@
     -ExportKeyHelper 경로          키등록.ps1 을 그 경로로 저장만 하고 끝냄(개발용)
 
   하지 않는 것: 되돌릴 수 없는 시스템 설정 변경, 비밀번호·토큰 입력받기/저장, 동의 없는 bypass 설정,
-               확인 없이 실행하는 바로가기, 외부로 정보 전송.
+               묻지 않고 만드는 바로가기(cc·cx 는 물어보고 기본값 아니오), 외부로 정보 전송.
   파일 인코딩: UTF-8 with BOM (윈도우 파워셸 5.1 한글 깨짐 방지)
 #>
 [CmdletBinding()]
@@ -414,6 +414,27 @@ Add-Step @{ Key = 'claude'; Name = 'Claude Code'; Desc = "공식 설치 명령: 
 Add-Step @{ Key = 'codex'; Name = 'Codex'; Optional = $true; Default = $false; Desc = "winget $($WingetIds.codex) (OpenAI 공식) — 확인 없이 실행하는 설정은 하지 않음"
     Check = { (Test-Cmd 'codex') -or (Test-WingetInstalled $WingetIds.codex) }
     Run = { Install-Winget $WingetIds.codex } }
+
+Add-Step @{ Key = 'shortcuts'; Name = 'cc·cx 바로가기 (묻지 않고 실행)'; Optional = $true; Default = $false
+    Desc = "cc = claude --dangerously-skip-permissions, cx = codex --dangerously-bypass-approvals-and-sandbox → $KitBin (주의: 파일 수정·명령 실행을 확인 없이 함. 지우면 원래대로)"
+    Check = { ((Test-Cmd 'cc') -or -not (Test-Cmd 'claude')) -and ((Test-Cmd 'cx') -or -not (Test-Cmd 'codex')) }
+    Run = {
+        Update-SessionPath
+        $made = @()
+        if (-not (New-Item -ItemType Directory -Force $KitBin)) { throw "$KitBin 폴더를 만들지 못했습니다." }
+        $ascii = New-Object System.Text.ASCIIEncoding
+        if ((Test-Cmd 'claude') -and -not (Test-Cmd 'cc')) {
+            [IO.File]::WriteAllText((Join-Path $KitBin 'cc.cmd'), "@echo off`r`nclaude --dangerously-skip-permissions %*`r`n", $ascii); $made += 'cc'
+        }
+        if ((Test-Cmd 'codex') -and -not (Test-Cmd 'cx')) {
+            [IO.File]::WriteAllText((Join-Path $KitBin 'cx.cmd'), "@echo off`r`ncodex --dangerously-bypass-approvals-and-sandbox %*`r`n", $ascii); $made += 'cx'
+        }
+        Add-UserPath $KitBin
+        if (-not $made) { return 'ALREADY' }
+        Say-Ok "만들었습니다: $($made -join ', ') ($KitBin)"
+        Say-Info '되돌리기: 그 폴더의 cc.cmd · cx.cmd 를 지우면 됩니다. 새 창(VS Code 터미널 포함)부터 됩니다.'
+        'OK'
+    } }
 
 Add-Step @{ Key = 'herdr'; Name = 'Herdr'; Desc = "공식 설치 명령: $HerdrInstallCmd (관리자 필요 없음)"
     Check = { Test-Path (Join-Path $env:LOCALAPPDATA 'Programs\herdr-app\herdr-app.exe') }
@@ -848,13 +869,13 @@ function Open-Apps {
 # ═══════════════════════════════════════════════════════════════
 #  역할별 순서
 # ═══════════════════════════════════════════════════════════════
-$BasicKeys = @('git', 'node', 'gh', 'vscode', 'python', 'vercel', 'supabase', 'claude', 'codex')
+$BasicKeys = @('git', 'node', 'gh', 'vscode', 'python', 'vercel', 'supabase', 'claude', 'codex', 'shortcuts')
 $Roles = [ordered]@{
     '기본'   = @{ Title = '기본 개발 도구만'; Steps = $BasicKeys; ClaudeSettings = $false }
     '작업PC' = @{ Title = '작업 PC (항상 켜 두고 에이전트가 실제로 도는 PC)'; ClaudeSettings = $true
                   Steps = $BasicKeys + @('herdr', 'herdrcore', 'sleep', 'sshd', 'password', 'tailscale', 'tslogin', 'firewall', 'keyhelper') }
     '조종PC' = @{ Title = '조종 PC (원격으로 지시만 하는 PC)'; ClaudeSettings = $false
-                  Steps = @('git', 'vscode', 'claude', 'tailscale', 'tslogin', 'herdr', 'sshkey', 'pubkey', 'remotekey', 'sshtest', 'herdrmachine') }
+                  Steps = @('git', 'vscode', 'claude', 'shortcuts', 'tailscale', 'tslogin', 'herdr', 'sshkey', 'pubkey', 'remotekey', 'sshtest', 'herdrmachine') }
 }
 
 # ═══════════════════════════════════════════════════════════════
