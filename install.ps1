@@ -152,6 +152,7 @@ Read-Host '  Enter 를 누르면 끝납니다' | Out-Null
 $KeyHelperScript = $RegisterCore + "`r`n" + $KeyHelperMain
 
 if ($ExportKeyHelper) {
+    if ($DryRun) { Write-Host "(미리보기) 키등록.ps1 저장 예정: $ExportKeyHelper"; return }
     [IO.File]::WriteAllText($ExportKeyHelper, $KeyHelperScript, (New-Object System.Text.UTF8Encoding $true))
     Write-Host "키등록.ps1 저장: $ExportKeyHelper"
     return
@@ -362,6 +363,7 @@ function Invoke-ChildPs([string]$Command) {
 }
 
 function Get-TailscaleIp {
+    $ErrorActionPreference = 'Continue'
     $ts = Get-Command tailscale -ErrorAction SilentlyContinue
     if (-not $ts) {
         $p = Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'
@@ -399,6 +401,7 @@ Add-Step @{ Key = 'node'; Name = 'Node.js LTS'; Desc = "winget $($WingetIds.node
 
 Add-Step @{ Key = 'npmpath'; Name = 'npm 전역 폴더 경로'; Desc = 'npm -g 로 깐 명령(vercel 등)을 찾을 수 있게 그 폴더를 만들고 사용자 PATH 에 넣음'
     Check = {
+        $ErrorActionPreference = 'Continue'   # 5.1: 프로그램이 경고만 찍어도 멈추지 않게
         Update-SessionPath
         if (-not (Test-Cmd 'npm')) { return $true }
         $pre = (& npm.cmd config get prefix 2>$null | Out-String).Trim()
@@ -406,6 +409,7 @@ Add-Step @{ Key = 'npmpath'; Name = 'npm 전역 폴더 경로'; Desc = 'npm -g �
         return ($pre -and (Test-Path $pre) -and ((@($u -split ';') + @(([Environment]::GetEnvironmentVariable('Path', 'Machine')) -split ';')) -contains $pre))
     }
     Run = {
+        $ErrorActionPreference = 'Continue'   # 5.1: 프로그램이 경고만 찍어도 멈추지 않게
         Update-SessionPath
         if (-not (Test-Cmd 'npm')) { return 'SKIP' }
         $pre = (& npm.cmd config get prefix 2>$null | Out-String).Trim()
@@ -446,6 +450,7 @@ Add-Step @{ Key = 'vscode'; Name = 'VS Code + 확장·기본 설정'; Desc = "wi
             Say-Ok '화면 언어: 한국어'; if ($r -eq 'ALREADY') { $r = 'OK' }
         }
         if (-not $code) { Say-Warn 'code 명령을 찾지 못해 확장은 건너뜁니다. VS Code 를 한 번 연 뒤 다시 실행하세요.'; return $r }
+        $ErrorActionPreference = 'Continue'   # 5.1: 프로그램이 경고만 찍어도 멈추지 않게
         $ext = (& $code --list-extensions 2>$null) -join "`n"
         foreach ($e in $VsCodeExtensions) {
             if ($ext -match ('(?im)^' + [regex]::Escape($e) + '$')) { Say-Skip "확장 이미 있음: $e"; continue }
@@ -474,8 +479,15 @@ Add-Step @{ Key = 'supabase'; Name = 'Supabase CLI'; Optional = $true; Default =
     Run = { $v = Install-SupabaseCli; Say-Ok "Supabase CLI $v → $KitBin"; 'OK' } }
 
 Add-Step @{ Key = 'claude'; Name = 'Claude Code'; Desc = "공식 설치 명령: $ClaudeInstallCmd"
-    Check = { (Test-Cmd 'claude') -or (Test-Path (Join-Path $env:USERPROFILE '.local\bin\claude.exe')) }
+    Check = { Test-Cmd 'claude' }
     Run = {
+        $exe = Join-Path $env:USERPROFILE '.local\bin\claude.exe'
+        if (Test-Path $exe) {
+            # 설치는 돼 있는데 PATH 에서 빠진 경우: 다시 설치하지 않고 경로만 넣는다
+            Add-UserPath (Split-Path $exe)
+            $v0 = Invoke-ChildPs 'claude --version'
+            if ($v0.Code -eq 0) { Say-Ok "PATH 를 고쳤습니다. claude --version → $($v0.Out)"; return 'OK' }
+        }
         $r = Invoke-ChildPs $ClaudeInstallCmd
         Write-Log $r.Out
         Add-UserPath (Join-Path $env:USERPROFILE '.local\bin')
@@ -651,12 +663,19 @@ Add-Step @{ Key = 'keyhelper'; Name = '키 등록 도우미 만들기'; Desc = "
     } }
 
 Add-Step @{ Key = 'sshkey'; Name = 'SSH 키 만들기'; Desc = '~\.ssh\id_ed25519 가 없을 때만 ssh-keygen (비밀문구 없음 → Herdr 자동 접속용)'
-    Check = { Test-Path (Join-Path $env:USERPROFILE '.ssh\id_ed25519') }
+    Check = { (Test-Path (Join-Path $env:USERPROFILE '.ssh\id_ed25519')) -and (Test-Path (Join-Path $env:USERPROFILE '.ssh\id_ed25519.pub')) }
     Run = {
         if (-not (Test-Cmd 'ssh-keygen')) { throw 'ssh-keygen 이 없습니다. 설정 → 앱 → 선택적 기능 → OpenSSH 클라이언트 를 추가하세요.' }
         $dir = Join-Path $env:USERPROFILE '.ssh'
         if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Force $dir | Out-Null }
         $key = Join-Path $dir 'id_ed25519'
+        if (Test-Path $key) {
+            # 개인 키는 그대로 두고 빠진 공개 키만 다시 만든다
+            $pubText = (& ssh-keygen.exe -y -f $key | Out-String).Trim()
+            if (-not $pubText) { throw '개인 키에서 공개 키를 만들지 못했습니다 (비밀문구가 걸린 키일 수 있어요).' }
+            [IO.File]::WriteAllText("$key.pub", $pubText + "`n", (New-Object System.Text.ASCIIEncoding))
+            Say-Ok '빠진 공개 키를 다시 만들었습니다.'; return 'OK'
+        }
         # 빈 비밀문구: 파워셸 5.1 은 빈 인자를 버려서 '""' 로, 7.3 이상은 '' 로 넘겨야 한다
         $empty = if ($PSVersionTable.PSVersion -ge [version]'7.3') { '' } else { '""' }
         & ssh-keygen.exe -t ed25519 -N $empty -f $key -C "$env:USERNAME@$env:COMPUTERNAME" -q
@@ -684,17 +703,29 @@ Add-Step @{ Key = 'remotekey'; Name = '작업 PC 에 키 자동 등록'; Optiona
         if (-not $addr) { return 'SKIP' }
         $k = $script:Answers.PubKey
         if (-not $k) { $k = (Get-Content (Join-Path $env:USERPROFILE '.ssh\id_ed25519.pub') -Raw).Trim() }
-        $remote = $RegisterCore + "`r`n" + "Write-Output ('HOYA:' + (Add-HoyaKey '" + ($k -replace "'", "''") + "'))"
-        $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($remote))
+        $os = ''
+        if ($DryRun) { $os = 'w' } else { $os = (Read-Host '    작업 PC 는 윈도우인가요, 맥인가요? (w = 윈도우 / m = 맥, 기본 w)').Trim() }
+        if ($k -notmatch '^ssh-[\w-]+ [A-Za-z0-9+/=]+( [^\x27"]*)?$') { throw "공개 키 모양이 이상합니다: $k" }
+        $ErrorActionPreference = 'Continue'   # 5.1: 프로그램이 경고만 찍어도 멈추지 않게
         Show-PasswordTips
-        Say-Info "$addr 에 접속합니다. 작업 PC 의 윈도우 비밀번호를 입력하세요."
-        $o = & ssh.exe -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 $addr "powershell -NoProfile -NonInteractive -EncodedCommand $enc" 2>&1 | Out-String
+        if ($os -match '^(m|M|맥)') {
+            Say-Info "$addr 에 접속합니다. 작업 Mac 의 로그인 비밀번호를 입력하세요."
+            # 큰따옴표 없이 보낸다 (5.1 은 큰따옴표가 든 인자를 깨뜨려 넘긴다)
+            $mac = "mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && (grep -qxF '$k' ~/.ssh/authorized_keys && echo HOYA:SKIP || (echo '$k' >> ~/.ssh/authorized_keys && echo HOYA:ADD))"
+            $o = & ssh.exe -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 $addr $mac 2>&1 | ForEach-Object { "$_" } | Out-String
+        } else {
+            $remote = $RegisterCore + "`r`n" + "Write-Output ('HOYA:' + (Add-HoyaKey '" + ($k -replace "'", "''") + "'))"
+            $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($remote))
+            Say-Info "$addr 에 접속합니다. 작업 PC 의 윈도우 비밀번호를 입력하세요."
+            $o = & ssh.exe -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 $addr "powershell -NoProfile -NonInteractive -EncodedCommand $enc" 2>&1 | ForEach-Object { "$_" } | Out-String
+        }
         Write-Log $o
         if ($o -notmatch 'HOYA:(\S+)') { throw "등록 결과를 받지 못했습니다. 주소·비밀번호·작업 PC 의 sshd 를 확인하세요. $($o.Trim())" }
         $res = $Matches[1]
         foreach ($p in ($res -split ';')) {
             $f = $p -split '\|'
-            switch ($f[0]) { 'ADD' { Say-Ok "등록: $($f[1])" } 'SKIP' { Say-Skip "이미 있음: $($f[1])" } 'ACL' { Say-Ok "권한 정리: $($f[1])" } default { Say-Warn ($f -join ' ') } }
+            $where = if ($f.Count -gt 1) { $f[1] } else { '~/.ssh/authorized_keys' }
+            switch ($f[0]) { 'ADD' { Say-Ok "등록: $where" } 'SKIP' { Say-Skip "이미 있음: $where" } 'ACL' { Say-Ok "권한 정리: $($f[1])" } default { Say-Warn ($f -join ' ') } }
         }
         if ($res -match 'FAIL\|.*ProgramData') { Say-Warn '관리자 계정용 파일 등록이 실패했습니다. 작업 PC 에서 [SSH 키 등록] 바로가기로 직접 등록하세요.' }
         'OK'
@@ -705,7 +736,8 @@ Add-Step @{ Key = 'sshtest'; Name = '비밀번호 없이 접속 테스트'; Desc
     Run = {
         $addr = Read-WorkAddress
         if (-not $addr) { return 'SKIP' }
-        $o = & ssh.exe -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 $addr 'echo ok' 2>&1 | Out-String
+        $ErrorActionPreference = 'Continue'
+        $o = & ssh.exe -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 $addr 'echo ok' 2>&1 | ForEach-Object { "$_" } | Out-String
         Write-Log $o
         if ($o -match '(?m)^ok\s*$') { Say-Ok '비밀번호 없이 접속됩니다.'; return 'OK' }
         throw "비밀번호 없이 접속되지 않습니다: $($o.Trim())"
@@ -744,8 +776,21 @@ Add-Step @{ Key = 'herdrmachine'; Name = 'Herdr 에 작업 PC 연결'; Desc = 'h
         if (-not $addr) { return 'SKIP' }
         $name = 'work-pc'
         $ls = Invoke-Hc @('machine', 'ls', '--json')
-        $have = $false
-        try { $have = [bool](@(($ls.Out | ConvertFrom-Json).machines) | Where-Object { $_.name -eq $name }) } catch {}
+        $have = $false; $m = $null
+        try { $m = @(($ls.Out | ConvertFrom-Json).machines) | Where-Object { $_.name -eq $name } | Select-Object -First 1 } catch {}
+        if ($m) {
+            $have = $true
+            $hostPart = ($addr -split '@')[-1]
+            if (($m | ConvertTo-Json -Depth 10 -Compress) -notmatch [regex]::Escape($hostPart)) {
+                Say-Warn "Herdr 의 '$name' 는 다른 주소로 등록돼 있습니다."
+                if ($DryRun) { Say-Info "(물어봄) 새 주소($addr)로 바꿀까요?" }
+                elseif (Ask-YesNo "새 주소($addr)로 바꿀까요? (예전 등록은 지워져요. 그쪽 터미널은 계속 돌아요)" $true) {
+                    $rm = Invoke-Hc @('machine', 'rm', $name); Write-Log $rm.Out
+                    if ($rm.Code -ne 0) { throw "예전 '$name' 를 지우지 못했습니다: $($rm.Out)" }
+                    $have = $false
+                }
+            }
+        }
         if ($have) { Say-Skip "Herdr 에 '$name' 가 이미 있습니다." }
         else {
             Say-Info "Herdr 에 '$name' ($addr) 를 추가합니다. 작업 PC 에 hc 가 없으면 복사할지 물어요 → y"
@@ -936,7 +981,7 @@ function Invoke-AccountLogins {
         $ok = $false; try { $ok = [bool](& $l.Test) } catch { Write-Log "로그인 확인 실패: $($l.Name) — $($_.Exception.Message)" }
         if ($ok) {
             Say-Skip "$($l.Name) — 이미 로그인돼 있습니다."
-            if ($k -eq 'github') { [void](& gh auth setup-git 2>&1); Set-GitIdentityFromGitHub }
+            if ($k -eq 'github') { if (-not $DryRun) { [void](& gh auth setup-git 2>&1) } else { Say-Info '(할 일) gh auth setup-git — git 이 GitHub 로그인을 쓰게 연결' }; Set-GitIdentityFromGitHub }
             Add-Result $label '이미 있음' ''; continue
         }
         Say ''

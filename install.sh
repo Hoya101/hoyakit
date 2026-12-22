@@ -190,11 +190,11 @@ while true; do
     echo '  공개 키 모양이 아닙니다. ssh-ed25519 또는 ssh-rsa 로 시작하는 한 줄 전체를 넣어 주세요.'; continue
   fi
   body=$(printf '%s' "$k" | cut -d' ' -f2)
-  mkdir -p "$HOME/.ssh"; chmod 700 "$HOME/.ssh"; touch "$AK"; chmod 600 "$AK"
+  { mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh" && touch "$AK" && chmod 600 "$AK"; } || { echo "  [실패] $AK 을 준비하지 못했습니다 (권한 확인)"; continue; }
   if grep -qF "$body" "$AK"; then echo "  [이미 있음] $AK"
   else
     [ -s "$AK" ] && [ "$(tail -c1 "$AK" | od -An -c | tr -d ' ')" != '\n' ] && printf '\n' >> "$AK"
-    printf '%s\n' "$k" >> "$AK"; echo "  [등록] $AK"
+    if printf '%s\n' "$k" >> "$AK"; then echo "  [등록] $AK"; else echo "  [실패] $AK 에 쓰지 못했습니다 (권한·디스크 공간 확인)"; continue; fi
   fi
   echo ''; echo '  끝났습니다. 휴대폰이나 다른 PC 에서 다시 Connect 해 보세요.'
   printf '  키를 하나 더 등록할까요? (y/n) '; read -r more
@@ -259,7 +259,7 @@ check() {
     herdrcore) have hc && hc server status --json </dev/null >/dev/null 2>&1 ;;
     remote)    have nc && nc -z -G 2 127.0.0.1 22 >/dev/null 2>&1 ;;
     tailscale) [ -d /Applications/Tailscale.app ] ;;
-    sshkey)    [ -f "$HOME/.ssh/id_ed25519" ] ;;
+    sshkey)    [ -f "$HOME/.ssh/id_ed25519" ] && [ -f "$HOME/.ssh/id_ed25519.pub" ] ;;
     *)         return 1 ;;
   esac
 }
@@ -286,6 +286,9 @@ run() {
     gh)        brew_formula "$F_GH" || return 1 ;;
     python)    brew_formula "$F_PYTHON" || return 1 ;;
     supabase)  brew_formula "$F_SUPABASE" || return 1 ;;
+    vercel)    have npm || { ERR='npm 이 없습니다. Node.js 를 먼저 설치하세요.'; return 1; }
+               npm install -g vercel || { ERR='npm install -g vercel 실패'; return 1; }
+               hash -r 2>/dev/null; have vercel || { ERR='설치 뒤 vercel 명령을 찾지 못했습니다. 새 터미널에서 확인하세요.'; return 1; } ;;
     codex)     brew_cask "$C_CODEX" || { warn "brew 설치 실패 → npm 으로 대신 설치합니다."; npm_global "$CODEX_NPM" || return 1; } ;;
     bypass)
       have python3 || { ERR='python3 가 없어 설정 파일을 안전하게 고칠 수 없습니다.'; return 1; }
@@ -381,14 +384,18 @@ run() {
       if [ -n "$ip" ]; then TS_IP="$ip"; ok "이 Mac 의 Tailscale 주소: $ip  ← 메모해 두세요"; return 0; fi
       warn '아직 주소를 못 받았습니다. 로그인한 뒤 tailscale ip -4 로 확인하세요.'; return 12 ;;
     keyhelper)
-      mkdir -p "$KIT_HOME"
-      printf '%s\n' "$KEY_HELPER_SCRIPT" > "$KEY_HELPER"; chmod +x "$KEY_HELPER"
       local cmdf="$HOME/Desktop/SSH 키 등록.command"
-      printf '#!/bin/bash\n"%s"\n' "$KEY_HELPER" > "$cmdf"; chmod +x "$cmdf"
+      { mkdir -p "$KIT_HOME" && printf '%s\n' "$KEY_HELPER_SCRIPT" > "$KEY_HELPER" && chmod +x "$KEY_HELPER"; } || { ERR="키 등록 도우미를 만들지 못했습니다: $KEY_HELPER"; return 1; }
+      { printf '#!/bin/bash\n"%s"\n' "$KEY_HELPER" > "$cmdf" && chmod +x "$cmdf"; } || { ERR='데스크탑에 바로가기를 만들지 못했습니다 (데스크탑 접근 권한 확인).'; return 1; }
       ok '데스크탑에 [SSH 키 등록.command] 를 만들었습니다 (더블클릭).' ;;
     sshkey)
       have ssh-keygen || { ERR='ssh-keygen 이 없습니다.'; return 1; }
       mkdir -p "$HOME/.ssh"; chmod 700 "$HOME/.ssh"
+      if [ -f "$HOME/.ssh/id_ed25519" ]; then
+        # 개인 키는 그대로 두고 빠진 공개 키만 다시 만든다
+        ssh-keygen -y -f "$HOME/.ssh/id_ed25519" > "$HOME/.ssh/id_ed25519.pub" && [ -s "$HOME/.ssh/id_ed25519.pub" ] || { ERR='개인 키에서 공개 키를 만들지 못했습니다 (비밀문구가 걸린 키일 수 있어요).'; return 1; }
+        ok '빠진 공개 키를 다시 만들었습니다.'; return 0
+      fi
       ssh-keygen -t ed25519 -N '' -f "$HOME/.ssh/id_ed25519" -C "$(id -un)@$(scutil --get LocalHostName 2>/dev/null || hostname -s)" -q || { ERR='SSH 키를 만들지 못했습니다.'; return 1; } ;;
     pubkey)
       [ -f "$HOME/.ssh/id_ed25519.pub" ] || { ERR='공개 키 파일이 없습니다.'; return 1; }
@@ -436,8 +443,25 @@ run() {
       have hc || { ERR='hc 가 없습니다. Herdr 를 먼저 설치하세요.'; return 1; }
       read_work_addr || return 11
       local mname='work-pc' already=0 t
-      if hc machine ls --json </dev/null 2>/dev/null | grep -q "\"name\": *\"$mname\""; then
-        skip "Herdr 에 '$mname' 가 이미 있습니다."; already=1
+      local mjson; mjson=$(hc machine ls --json </dev/null 2>/dev/null | python3 -c 'import json,sys
+n=sys.argv[1]
+try: ms=json.load(sys.stdin).get("machines",[])
+except Exception: ms=[]
+for m in ms:
+    if m.get("name")==n: print(json.dumps(m))' "$mname" 2>/dev/null)
+      if [ -n "$mjson" ]; then
+        already=1
+        case "$mjson" in
+          *"${WORK_ADDR##*@}"*) ;;
+          *) warn "Herdr 의 '$mname' 는 다른 주소로 등록돼 있습니다."
+             if ask_yn "새 주소($WORK_ADDR)로 바꿀까요? (예전 등록은 지워져요. 그쪽 터미널은 계속 돌아요)" y; then
+               hc machine rm "$mname" </dev/null >/dev/null 2>&1 || { ERR="예전 '$mname' 를 지우지 못했습니다."; return 1; }
+               already=0
+             fi ;;
+        esac
+      fi
+      if [ $already = 1 ]; then
+        skip "Herdr 에 '$mname' 가 이미 있습니다."
       else
         info "Herdr 에 '$mname' ($WORK_ADDR) 를 추가합니다. 작업 PC 에 hc 가 없으면 복사할지 물어요 → y"
         hc machine add "$WORK_ADDR" --name "$mname" </dev/tty || { ERR='hc machine add 가 실패했습니다. 키 등록·접속 테스트가 먼저 성공해야 합니다.'; return 1; }
@@ -473,10 +497,10 @@ codex_bypass_on() {
   printf '%s\n' "$top" | grep -qE '^[[:space:]]*approval_policy[[:space:]]*=[[:space:]]*"never"' &&
   printf '%s\n' "$top" | grep -qE '^[[:space:]]*sandbox_mode[[:space:]]*=[[:space:]]*"danger-full-access"'
 }
-backup_file() { local f="$1" bak; [ -f "$f" ] || return 0; bak="$f.backup"; [ -e "$bak" ] && bak="$f.backup_$STAMP"; cp "$f" "$bak" && ok "백업: $bak"; }
+backup_file() { local f="$1" bak; [ -f "$f" ] || return 0; bak="$f.backup"; [ -e "$bak" ] && bak="$f.backup_$STAMP"; cp "$f" "$bak" || { ERR="백업을 만들지 못해 $f 는 건드리지 않았습니다."; return 1; }; ok "백업: $bak"; }
 claude_bypass_file() {
   local f="$HOME/.claude/settings.json"
-  mkdir -p "$HOME/.claude"; backup_file "$f"
+  mkdir -p "$HOME/.claude"; backup_file "$f" || return 1
   python3 - "$f" <<'PY' || { ERR='Claude settings.json 을 고치지 못했습니다 (JSON 형식 확인).'; return 1; }
 import json, os, sys
 p = sys.argv[1]
@@ -497,7 +521,7 @@ PY
 }
 codex_bypass_file() {
   local d="${CODEX_HOME:-$HOME/.codex}" f
-  f="$d/config.toml"; mkdir -p "$d"; backup_file "$f"
+  f="$d/config.toml"; mkdir -p "$d"; backup_file "$f" || return 1
   python3 - "$f" <<'PY' || { ERR='Codex config.toml 을 고치지 못했습니다.'; return 1; }
 import os, re, sys
 p = sys.argv[1]
@@ -602,7 +626,10 @@ account_logins() {
     any=1; name=$(login_name $k); label="로그인: $name"
     if login_test $k; then
       skip "$name — 이미 로그인돼 있습니다."
-      [ $k = github ] && { gh auth setup-git >/dev/null 2>&1; git_identity_from_github; }
+      if [ $k = github ]; then
+        if [ "$DRYRUN" = 1 ]; then info '(할 일) gh auth setup-git — git 이 GitHub 로그인을 쓰게 연결'; else gh auth setup-git >/dev/null 2>&1; fi
+        git_identity_from_github
+      fi
       add_result "$label" '이미 있음'; continue
     fi
     say ''
