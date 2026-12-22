@@ -415,6 +415,19 @@ Add-Step @{ Key = 'codex'; Name = 'Codex'; Optional = $true; Default = $false; D
     Check = { (Test-Cmd 'codex') -or (Test-WingetInstalled $WingetIds.codex) }
     Run = { Install-Winget $WingetIds.codex } }
 
+Add-Step @{ Key = 'bypass'; Name = 'Claude·Codex 전역 bypass (묻지 않고 실행)'; Optional = $true; Default = $false
+    Desc = 'Claude: ~\.claude\settings.json 에 bypassPermissions, Codex: ~\.codex\config.toml 에 approval_policy=never · sandbox_mode=danger-full-access (주의: 확인 없이 파일 수정·명령 실행. 원래 파일은 백업)'
+    Check = { ((Test-ClaudeBypassOn) -or -not (Test-Cmd 'claude')) -and ((Test-CodexBypassOn) -or -not (Test-Cmd 'codex')) }
+    Run = {
+        Update-SessionPath
+        $did = $false
+        if ((Test-Cmd 'claude') -and -not (Test-ClaudeBypassOn)) { Set-ClaudeBypassFile; $did = $true }
+        if ((Test-Cmd 'codex') -and -not (Test-CodexBypassOn)) { Set-CodexBypassFile; $did = $true }
+        if (-not $did) { return 'ALREADY' }
+        Say-Info '이미 열려 있던 Claude·Codex 창은 닫고 새로 열어야 적용됩니다.'
+        'OK'
+    } }
+
 Add-Step @{ Key = 'shortcuts'; Name = 'cc·cx 바로가기 (묻지 않고 실행)'; Optional = $true; Default = $false
     Desc = "cc = claude --dangerously-skip-permissions, cx = codex --dangerously-bypass-approvals-and-sandbox → $KitBin (주의: 파일 수정·명령 실행을 확인 없이 함. 지우면 원래대로)"
     Check = { ((Test-Cmd 'cc') -or -not (Test-Cmd 'claude')) -and ((Test-Cmd 'cx') -or -not (Test-Cmd 'codex')) }
@@ -670,38 +683,53 @@ function Read-WorkAddress {
 # ═══════════════════════════════════════════════════════════════
 #  Claude Code 전역 설정 (선택, 기본값 꺼짐)
 # ═══════════════════════════════════════════════════════════════
-function Set-ClaudeBypass {
-    $dir = Join-Path $env:USERPROFILE '.claude'
-    $f = Join-Path $dir 'settings.json'
-    Say ''
-    Say '    ┌ 주의: bypass 모드 ─────────────────────────────' 'Red'
-    Say '    │ bypass 는 확인 없이 파일 수정·명령 실행을 합니다.' 'Red'
-    Say '    │ 원격(회사·휴대폰)에서 지시할 때도 그대로 실행됩니다.' 'Red'
-    Say '    │ 실수한 지시도 묻지 않고 실행되니, 중요한 폴더는 백업해 두세요.' 'Red'
-    Say '    └─────────────────────────────────────────────' 'Red'
-    if (-not (Ask-YesNo 'Claude Code 를 항상 bypass 모드로 시작하게 할까요?' $false)) { Add-Result 'Claude bypass 기본값' '건너뜀' '선택 안 함'; return }
-    if ($DryRun) { Add-Result 'Claude bypass 기본값' '미리보기' "$f 에 permissions.defaultMode 추가"; return }
-    try {
-        if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Force $dir | Out-Null }
-        $obj = New-Object psobject
-        if (Test-Path $f) {
-            $raw = [IO.File]::ReadAllText($f)
-            if ($raw.Trim()) { $obj = $raw | ConvertFrom-Json }     # 형식이 틀리면 여기서 멈추고 파일은 건드리지 않는다
-            $bak = "$f.backup"
-            if (Test-Path $bak) { $bak = "$f.backup_$Stamp" }
-            Copy-Item $f $bak
-            Say-Ok "백업: $bak"
+function Get-CodexConfigPath { $d = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE '.codex' }; return (Join-Path $d 'config.toml') }
+function Test-ClaudeBypassOn {
+    $f = Join-Path $env:USERPROFILE '.claude\settings.json'
+    if (-not (Test-Path $f)) { return $false }
+    try { return ((Get-Content $f -Raw | ConvertFrom-Json).permissions.defaultMode -eq 'bypassPermissions') } catch { return $false }
+}
+function Test-CodexBypassOn {
+    $f = Get-CodexConfigPath
+    if (-not (Test-Path $f)) { return $false }
+    $top = @(); foreach ($l in [IO.File]::ReadAllLines($f)) { if ($l -match '^\s*\[') { break }; $top += $l }
+    return [bool](($top -match '^\s*approval_policy\s*=\s*"never"') -and ($top -match '^\s*sandbox_mode\s*=\s*"danger-full-access"'))
+}
+function Backup-File([string]$f) {
+    if (-not (Test-Path $f)) { return }
+    $bak = "$f.backup"; if (Test-Path $bak) { $bak = "$f.backup_$Stamp" }
+    Copy-Item $f $bak; Say-Ok "백업: $bak"
+}
+function Set-ClaudeBypassFile {
+    $dir = Join-Path $env:USERPROFILE '.claude'; $f = Join-Path $dir 'settings.json'
+    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Force $dir | Out-Null }
+    $obj = New-Object psobject
+    if (Test-Path $f) { $raw = [IO.File]::ReadAllText($f); if ($raw.Trim()) { $obj = $raw | ConvertFrom-Json } }   # 형식이 틀리면 여기서 멈추고 파일은 건드리지 않는다
+    Backup-File $f
+    if (-not ($obj.PSObject.Properties.Name -contains 'permissions')) { $obj | Add-Member -NotePropertyName permissions -NotePropertyValue (New-Object psobject) }
+    if ($obj.permissions.PSObject.Properties.Name -contains 'defaultMode') { $obj.permissions.defaultMode = 'bypassPermissions' }
+    else { $obj.permissions | Add-Member -NotePropertyName defaultMode -NotePropertyValue 'bypassPermissions' }
+    [IO.File]::WriteAllText($f, ($obj | ConvertTo-Json -Depth 50), (New-Object System.Text.UTF8Encoding $false))
+    Say-Ok "Claude 적용: $f"
+    Say-Info '되돌리기: settings.json 에서 "defaultMode": "bypassPermissions" 줄을 지우거나 settings.json.backup 으로 덮어쓰기'
+}
+function Set-CodexBypassFile {
+    $f = Get-CodexConfigPath; $dir = Split-Path $f
+    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Force $dir | Out-Null }
+    $lines = New-Object System.Collections.Generic.List[string]
+    if (Test-Path $f) { foreach ($l in [IO.File]::ReadAllLines($f)) { $lines.Add($l) } }
+    Backup-File $f
+    $want = [ordered]@{ approval_policy = '"never"'; sandbox_mode = '"danger-full-access"' }
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        if ($lines[$i] -match '^\s*\[') { break }                 # 맨 위(표 밖) 설정만 고친다
+        if ($lines[$i] -match '^\s*(approval_policy|sandbox_mode)\s*=' -and $want.Contains($Matches[1])) {
+            $k = $Matches[1]; $lines[$i] = "$k = $($want[$k])"; $want.Remove($k)
         }
-        if (-not ($obj.PSObject.Properties.Name -contains 'permissions')) { $obj | Add-Member -NotePropertyName permissions -NotePropertyValue (New-Object psobject) }
-        if ($obj.permissions.PSObject.Properties.Name -contains 'defaultMode') { $obj.permissions.defaultMode = 'bypassPermissions' }
-        else { $obj.permissions | Add-Member -NotePropertyName defaultMode -NotePropertyValue 'bypassPermissions' }
-        [IO.File]::WriteAllText($f, ($obj | ConvertTo-Json -Depth 50), (New-Object System.Text.UTF8Encoding $false))
-        Say-Ok "적용: $f"
-        Say-Info '되돌리기: settings.json 에서 "defaultMode": "bypassPermissions" 줄을 지우거나,'
-        Say-Info "          백업으로 덮어쓰기 → Copy-Item '$f.backup' '$f' -Force"
-        Say-Info '이미 열려 있던 Claude 창은 /exit 후 claude --resume 으로 다시 열어야 적용됩니다.'
-        Add-Result 'Claude bypass 기본값' '설치됨' 'settings.json 백업 후 추가'
-    } catch { Say-Fail $_.Exception.Message; Add-Result 'Claude bypass 기본값' '실패' $_.Exception.Message }
+    }
+    $j = 0; foreach ($k in @($want.Keys)) { $lines.Insert($j, "$k = $($want[$k])"); $j++ }
+    [IO.File]::WriteAllText($f, (($lines -join "`n") + "`n"), (New-Object System.Text.UTF8Encoding $false))
+    Say-Ok "Codex 적용: $f"
+    Say-Info '되돌리기: config.toml 에서 approval_policy · sandbox_mode 두 줄을 지우거나 config.toml.backup 으로 덮어쓰기'
 }
 
 function Add-ClaudeDevRule {
@@ -869,13 +897,13 @@ function Open-Apps {
 # ═══════════════════════════════════════════════════════════════
 #  역할별 순서
 # ═══════════════════════════════════════════════════════════════
-$BasicKeys = @('git', 'node', 'gh', 'vscode', 'python', 'vercel', 'supabase', 'claude', 'codex', 'shortcuts')
+$BasicKeys = @('git', 'node', 'gh', 'vscode', 'python', 'vercel', 'supabase', 'claude', 'codex', 'bypass', 'shortcuts')
 $Roles = [ordered]@{
     '기본'   = @{ Title = '기본 개발 도구만'; Steps = $BasicKeys; ClaudeSettings = $false }
     '작업PC' = @{ Title = '작업 PC (항상 켜 두고 에이전트가 실제로 도는 PC)'; ClaudeSettings = $true
                   Steps = $BasicKeys + @('herdr', 'herdrcore', 'sleep', 'sshd', 'password', 'tailscale', 'tslogin', 'firewall', 'keyhelper') }
     '조종PC' = @{ Title = '조종 PC (원격으로 지시만 하는 PC)'; ClaudeSettings = $false
-                  Steps = @('git', 'vscode', 'claude', 'shortcuts', 'tailscale', 'tslogin', 'herdr', 'sshkey', 'pubkey', 'remotekey', 'sshtest', 'herdrmachine') }
+                  Steps = @('git', 'vscode', 'claude', 'bypass', 'shortcuts', 'tailscale', 'tslogin', 'herdr', 'sshkey', 'pubkey', 'remotekey', 'sshtest', 'herdrmachine') }
 }
 
 # ═══════════════════════════════════════════════════════════════
@@ -962,7 +990,7 @@ foreach ($k in $selected) {
     Say ("   {0,2}. {1}{2}" -f $i, $s.Name, $t)
     Say ("       {0}" -f $s.Desc) 'DarkGray'
 }
-if ($roleInfo.ClaudeSettings) { Say '   +  Claude Code 전역 설정 (bypass, 개발 서버 규칙) — 따로 묻고 기본값은 "아니오"' }
+if ($roleInfo.ClaudeSettings) { Say '   +  Claude Code 개발 서버 규칙 — 따로 묻고 기본값은 "아니오"' }
 Say ''
 if (-not $DryRun) {
     $go = Read-Host '  시작하려면 Enter, 그만두려면 n'
@@ -1008,7 +1036,6 @@ try {
     if ($roleInfo.ClaudeSettings) {
         Say ''
         Say '  [+] Claude Code 전역 설정 (선택)' 'Cyan'
-        Set-ClaudeBypass
         Add-ClaudeDevRule
     }
 } finally {

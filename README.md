@@ -84,7 +84,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -c "irm https://github.com/Hoya101
 
 - 스마트 앱 컨트롤 끄기 같은 되돌릴 수 없는 시스템 설정 변경
 - 비밀번호·토큰 입력받기나 저장
-- 동의 없는 bypass 설정, 묻지 않고 만드는 바로가기 (cc·cx 는 설치 중에 묻고 기본값은 「아니오」)
+- 동의 없는 bypass 설정, 묻지 않고 만드는 바로가기 (전역 bypass·cc·cx 는 설치 중에 묻고 기본값은 「아니오」)
 - 외부로 정보 전송
 
 ## 파일

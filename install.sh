@@ -207,6 +207,7 @@ meta() {
     vercel)    echo "Vercel CLI^npm i -g vercel — 웹사이트 배포 도구 (Node.js 필요)^0^1^y^" ;;
     supabase)  echo "Supabase CLI^brew install $F_SUPABASE (Supabase 공식 맥 설치 방법)^0^1^y^" ;;
     claude)    echo "Claude Code^공식 설치 명령: $CLAUDE_INSTALL_CMD^0^0^y^" ;;
+    bypass)    echo "Claude·Codex 전역 bypass (묻지 않고 실행)^Claude: ~/.claude/settings.json 에 bypassPermissions, Codex: ~/.codex/config.toml 에 approval_policy=never · sandbox_mode=danger-full-access (주의: 확인 없이 파일 수정·명령 실행. 원래 파일은 백업)^0^1^n^" ;;
     shortcuts) echo "cc·cx 바로가기 (묻지 않고 실행)^~/.zshrc 별칭: cc = claude --dangerously-skip-permissions, cx = codex --dangerously-bypass-approvals-and-sandbox (주의: 확인 없이 실행. 그 두 줄을 지우면 원래대로)^0^1^n^" ;;
     codex)     echo "Codex^brew install --cask $C_CODEX (OpenAI 공식) — 확인 없이 실행하는 설정은 하지 않음^0^1^n^" ;;
     herdr)     echo "Herdr^공식 설치 명령: $HERDR_INSTALL_CMD (관리자 필요 없음)^0^0^y^" ;;
@@ -239,6 +240,7 @@ check() {
     supabase)  have supabase ;;
     claude)    have claude || [ -x "$LOCAL_BIN/claude" ] ;;
     codex)     have codex ;;
+    bypass)    { claude_bypass_on || ! have claude; } && { codex_bypass_on || ! have codex; } ;;
     shortcuts) { grep -qs "^alias cc=" "$HOME/.zshrc" || ! have claude; } && { grep -qs "^alias cx=" "$HOME/.zshrc" || ! have codex; } ;;
     herdr)     [ -d "$HOME/Applications/Herdr.app" ] || [ -d /Applications/Herdr.app ] ;;
     herdrcore) have hc && hc server status --json </dev/null >/dev/null 2>&1 ;;
@@ -272,6 +274,13 @@ run() {
     python)    brew_formula "$F_PYTHON" || return 1 ;;
     supabase)  brew_formula "$F_SUPABASE" || return 1 ;;
     codex)     brew_cask "$C_CODEX" || return 1 ;;
+    bypass)
+      have python3 || { ERR='python3 가 없어 설정 파일을 안전하게 고칠 수 없습니다.'; return 1; }
+      local did=0
+      if have claude && ! claude_bypass_on; then claude_bypass_file || return 1; did=1; fi
+      if have codex && ! codex_bypass_on; then codex_bypass_file || return 1; did=1; fi
+      [ $did = 1 ] || return 10
+      info '이미 열려 있던 Claude·Codex 창은 닫고 새로 열어야 적용됩니다.' ;;
     shortcuts)
       # 맥의 cc 는 C 컴파일러라 파일로 덮지 않는다 — 내가 치는 zsh 창에서만 통하는 별칭으로 만든다
       local made='' z="$HOME/.zshrc"
@@ -422,23 +431,19 @@ read_work_addr() {
 }
 
 # ═══ Claude Code 전역 설정 (선택, 기본값 꺼짐) ═══
-claude_bypass() {
-  local f="$HOME/.claude/settings.json" bak
-  say ''
-  say "${R}    ┌ 주의: bypass 모드 ─────────────────────────────${N}"
-  say "${R}    │ bypass 는 확인 없이 파일 수정·명령 실행을 합니다.${N}"
-  say "${R}    │ 원격(회사·휴대폰)에서 지시할 때도 그대로 실행됩니다.${N}"
-  say "${R}    │ 실수한 지시도 묻지 않고 실행되니, 중요한 폴더는 백업해 두세요.${N}"
-  say "${R}    └─────────────────────────────────────────────${N}"
-  ask_yn 'Claude Code 를 항상 bypass 모드로 시작하게 할까요?' n || { add_result 'Claude bypass 기본값' '건너뜀' '선택 안 함'; return; }
-  [ "$DRYRUN" = 1 ] && { add_result 'Claude bypass 기본값' '미리보기' "$f 에 permissions.defaultMode 추가"; return; }
-  have python3 || { bad 'python3 가 없어 설정 파일을 안전하게 고칠 수 없습니다.'; add_result 'Claude bypass 기본값' '실패' 'python3 없음'; return; }
-  mkdir -p "$HOME/.claude"
-  if [ -f "$f" ]; then
-    bak="$f.backup"; [ -e "$bak" ] && bak="$f.backup_$STAMP"
-    cp "$f" "$bak" && ok "백업: $bak"
-  fi
-  if python3 - "$f" <<'PY'
+# ═══ 전역 bypass (선택 단계 bypass 에서 씀) ═══
+claude_bypass_on() { grep -qs '"defaultMode": *"bypassPermissions"' "$HOME/.claude/settings.json"; }
+codex_bypass_on() {
+  local f="${CODEX_HOME:-$HOME/.codex}/config.toml" top
+  top=$(awk '/^[[:space:]]*\[/{exit} {print}' "$f" 2>/dev/null)
+  printf '%s\n' "$top" | grep -qE '^[[:space:]]*approval_policy[[:space:]]*=[[:space:]]*"never"' &&
+  printf '%s\n' "$top" | grep -qE '^[[:space:]]*sandbox_mode[[:space:]]*=[[:space:]]*"danger-full-access"'
+}
+backup_file() { local f="$1" bak; [ -f "$f" ] || return 0; bak="$f.backup"; [ -e "$bak" ] && bak="$f.backup_$STAMP"; cp "$f" "$bak" && ok "백업: $bak"; }
+claude_bypass_file() {
+  local f="$HOME/.claude/settings.json"
+  mkdir -p "$HOME/.claude"; backup_file "$f"
+  python3 - "$f" <<'PY' || { ERR='Claude settings.json 을 고치지 못했습니다 (JSON 형식 확인).'; return 1; }
 import json, os, sys
 p = sys.argv[1]
 d = {}
@@ -452,13 +457,27 @@ if not isinstance(perm, dict):
 perm['defaultMode'] = 'bypassPermissions'
 open(p, 'w', encoding='utf-8').write(json.dumps(d, ensure_ascii=False, indent=2) + '\n')
 PY
-  then
-    ok "적용: $f"
-    info '되돌리기: settings.json 에서 "defaultMode": "bypassPermissions" 줄을 지우거나,'
-    info "          백업으로 덮어쓰기 → cp '$f.backup' '$f'"
-    info '이미 열려 있던 Claude 창은 /exit 후 claude --resume 으로 다시 열어야 적용됩니다.'
-    add_result 'Claude bypass 기본값' '설치됨' 'settings.json 백업 후 추가'
-  else bad 'settings.json 을 고치지 못했습니다.'; add_result 'Claude bypass 기본값' '실패' 'JSON 형식 확인 필요'; fi
+  ok "Claude 적용: $f"
+  info '되돌리기: settings.json 에서 "defaultMode": "bypassPermissions" 줄을 지우거나 settings.json.backup 으로 덮어쓰기'
+}
+codex_bypass_file() {
+  local d="${CODEX_HOME:-$HOME/.codex}" f
+  f="$d/config.toml"; mkdir -p "$d"; backup_file "$f"
+  python3 - "$f" <<'PY' || { ERR='Codex config.toml 을 고치지 못했습니다.'; return 1; }
+import os, re, sys
+p = sys.argv[1]
+lines = open(p, encoding='utf-8').read().splitlines() if os.path.exists(p) else []
+want = {'approval_policy': '"never"', 'sandbox_mode': '"danger-full-access"'}
+end = next((i for i, l in enumerate(lines) if re.match(r'\s*\[', l)), len(lines))   # 맨 위(표 밖) 설정만 고친다
+for i in range(end):
+    m = re.match(r'\s*(approval_policy|sandbox_mode)\s*=', lines[i])
+    if m and m.group(1) in want:
+        lines[i] = '%s = %s' % (m.group(1), want.pop(m.group(1)))
+lines = ['%s = %s' % kv for kv in want.items()] + lines
+open(p, 'w', encoding='utf-8').write('\n'.join(lines) + '\n')
+PY
+  ok "Codex 적용: $f"
+  info '되돌리기: config.toml 에서 approval_policy · sandbox_mode 두 줄을 지우거나 config.toml.backup 으로 덮어쓰기'
 }
 claude_dev_rule() {
   local f="$HOME/.claude/CLAUDE.md" ip="${TS_IP:-}"
@@ -628,10 +647,10 @@ show_results() {
 }
 
 # ═══ 역할별 순서 ═══
-BASIC='clt brew git node gh vscode python vercel supabase claude codex shortcuts'
+BASIC='clt brew git node gh vscode python vercel supabase claude codex bypass shortcuts'
 STEPS_BASIC="$BASIC"
 STEPS_WORK="$BASIC herdr herdrcore sleep remote tailscale tslogin keyhelper"
-STEPS_CONTROL='clt brew git vscode claude shortcuts tailscale tslogin herdr sshkey pubkey remotekey sshtest herdrmachine'
+STEPS_CONTROL='clt brew git vscode claude bypass shortcuts tailscale tslogin herdr sshkey pubkey remotekey sshtest herdrmachine'
 ALL_KEYS="$BASIC herdr herdrcore sleep remote tailscale tslogin keyhelper sshkey pubkey remotekey sshtest herdrmachine"
 
 # ═══ 시작 ═══
@@ -698,7 +717,7 @@ for k in $SELECTED; do
   printf '   %2d. %s%s\n' "$i" "$(field $k 1)" "$tags"
   printf '       %s%s%s\n' "$D" "$(field $k 2)" "$N"
 done
-[ "$CLAUDE_SETTINGS" = 1 ] && say '   +  Claude Code 전역 설정 (bypass, 개발 서버 규칙) — 따로 묻고 기본값은 "아니오"'
+[ "$CLAUDE_SETTINGS" = 1 ] && say '   +  Claude Code 개발 서버 규칙 — 따로 묻고 기본값은 "아니오"'
 say ''
 if [ "$DRYRUN" = 0 ]; then
   printf '  시작하려면 Enter, 그만두려면 n '; go=$(read_tty) || exit 1
@@ -731,7 +750,6 @@ done
 
 if [ "$CLAUDE_SETTINGS" = 1 ]; then
   say ''; say "${C}  [+] Claude Code 전역 설정 (선택)${N}"
-  claude_bypass
   claude_dev_rule
 fi
 
