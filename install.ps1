@@ -36,6 +36,11 @@ $WingetIds = @{
     codex     = 'OpenAI.Codex'
 }
 $VsCodeKoreanPack  = 'MS-CEINTL.vscode-language-pack-ko'
+$VsCodeExtensions  = @($VsCodeKoreanPack, 'pkief.material-icon-theme', 'openai.chatgpt', 'anthropic.claude-code')   # 한국어·아이콘·Codex·Claude Code
+$ClaudeNpmPkg      = '@anthropic-ai/claude-code'   # 공식 설치가 실패할 때만 쓰는 대안
+$CodexNpmPkg       = '@openai/codex'
+$LatestPs1Url      = 'https://github.com/Hoya101/hoyakit/releases/latest/download/install.ps1'
+$MinWinBuild       = 17763                         # 윈도우 10 1809 이상
 $ClaudeInstallCmd  = 'irm https://claude.ai/install.ps1 | iex'                    # Claude Code 공식 설치 명령
 $HerdrInstallCmd   = 'irm https://releases.herdr.dev/app/install.ps1 | iex'       # herdr.dev/download 에서 확인
 $SupabaseRepo      = 'supabase/cli'                                               # GitHub 공식 배포 파일 + checksums.txt
@@ -277,6 +282,29 @@ function Test-WingetInstalled([string]$Id) {
     return ($LASTEXITCODE -eq 0)
 }
 
+function Invoke-Download([string]$Url, [string]$OutFile) {
+    # 끊기면 최대 3번 다시 받는다. 받는 중엔 .part 로 두었다가 다 받으면 이름을 바꾼다.
+    $part = "$OutFile.part"
+    for ($n = 1; $n -le 3; $n++) {
+        try {
+            Invoke-WebRequest -Uri $Url -OutFile $part -UseBasicParsing
+            Move-Item -LiteralPath $part -Destination $OutFile -Force
+            return
+        } catch {
+            Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue
+            if ($n -eq 3) { throw "내려받기 실패 (3번 시도): $Url — $($_.Exception.Message)" }
+            Say-Warn "내려받기가 끊겼습니다. 다시 시도합니다 ($n/3)"; Start-Sleep -Seconds (3 * $n)
+        }
+    }
+}
+function Install-NpmGlobal([string]$Pkg) {
+    Update-SessionPath
+    if (-not (Test-Cmd 'npm')) { throw 'npm 이 없어 대안 설치도 못 합니다. Node.js 를 먼저 설치하세요.' }
+    Say-Info "대안 설치: npm install -g $Pkg"
+    & npm.cmd install -g $Pkg | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw "npm 대안 설치도 실패했습니다 (코드 $LASTEXITCODE)" }
+    Update-SessionPath
+}
 function Install-Winget([string]$Id) {
     if (-not (Test-Cmd 'winget')) { throw 'winget 이 없습니다. Microsoft Store 에서 "앱 설치 관리자(App Installer)" 를 설치한 뒤 다시 실행하세요.' }
     Say-Info "winget install $Id (몇 분 걸릴 수 있어요. 설치 프로그램이 관리자 확인 창을 띄우면 [예])"
@@ -304,8 +332,9 @@ function Install-SupabaseCli {
     try {
         Say-Info "Supabase CLI $ver 공식 배포 파일 내려받는 중…"
         $zip = Join-Path $tmp $zipName
-        Invoke-WebRequest -Uri "$base/$zipName" -OutFile $zip -UseBasicParsing
-        $sums = (Invoke-WebRequest -Uri "$base/checksums.txt" -UseBasicParsing).Content
+        Invoke-Download "$base/$zipName" $zip
+        $sumFile = Join-Path $tmp 'checksums.txt'; Invoke-Download "$base/checksums.txt" $sumFile
+        $sums = [IO.File]::ReadAllText($sumFile)
         if ($sums -is [byte[]]) { $sums = [Text.Encoding]::UTF8.GetString($sums) }
         $line = ($sums -split "`n") | Where-Object { $_ -match ([regex]::Escape($zipName) + '\s*$') } | Select-Object -First 1
         if (-not $line) { throw 'checksums.txt 에서 지문 값을 찾지 못했습니다.' }
@@ -355,16 +384,43 @@ Add-Step @{ Key = 'git'; Name = 'Git'; Desc = "winget $($WingetIds.git) — 코�
     Check = { (Test-Cmd 'git') -or (Test-WingetInstalled $WingetIds.git) }
     Run = { Install-Winget $WingetIds.git; if (-not (Test-Cmd 'git')) { throw 'Git 을 설치했지만 git 명령을 찾지 못했습니다.' }; 'OK' } }
 
+Add-Step @{ Key = 'gitsetup'; Name = 'Git 기본 설정'; Desc = '처음 만드는 저장소의 기본 브랜치 이름이 비어 있으면 main 으로 (GitHub 기본값과 같게)'
+    Check = { (-not (Test-Cmd 'git')) -or [bool](git config --global --get init.defaultBranch) }
+    Run = {
+        Update-SessionPath
+        if (-not (Test-Cmd 'git')) { return 'SKIP' }
+        git config --global init.defaultBranch main
+        Say-Ok '기본 브랜치: main'; 'OK'
+    } }
+
 Add-Step @{ Key = 'node'; Name = 'Node.js LTS'; Desc = "winget $($WingetIds.node) — 웹 프로그램 실행 도구 (npm 포함)"
     Check = { (Test-Cmd 'node') -or (Test-WingetInstalled $WingetIds.node) }
     Run = { Install-Winget $WingetIds.node } }
+
+Add-Step @{ Key = 'npmpath'; Name = 'npm 전역 폴더 경로'; Desc = 'npm -g 로 깐 명령(vercel 등)을 찾을 수 있게 그 폴더를 만들고 사용자 PATH 에 넣음'
+    Check = {
+        Update-SessionPath
+        if (-not (Test-Cmd 'npm')) { return $true }
+        $pre = (& npm.cmd config get prefix 2>$null | Out-String).Trim()
+        $u = [Environment]::GetEnvironmentVariable('Path', 'User')
+        return ($pre -and (Test-Path $pre) -and ((@($u -split ';') + @(([Environment]::GetEnvironmentVariable('Path', 'Machine')) -split ';')) -contains $pre))
+    }
+    Run = {
+        Update-SessionPath
+        if (-not (Test-Cmd 'npm')) { return 'SKIP' }
+        $pre = (& npm.cmd config get prefix 2>$null | Out-String).Trim()
+        if (-not $pre) { $pre = Join-Path $env:APPDATA 'npm'; & npm.cmd config set prefix $pre | Out-Null }
+        if (-not (Test-Path $pre)) { New-Item -ItemType Directory -Force $pre | Out-Null }
+        Add-UserPath $pre
+        Say-Ok "npm 전역 폴더: $pre (사용자 PATH 에 있음)"; 'OK'
+    } }
 
 Add-Step @{ Key = 'gh'; Name = 'GitHub CLI'; Desc = "winget $($WingetIds.gh) — 명령어로 GitHub 저장소 다루기"
     Check = { (Test-Cmd 'gh') -or (Test-WingetInstalled $WingetIds.gh) }
     Run = { Install-Winget $WingetIds.gh } }
 
-Add-Step @{ Key = 'vscode'; Name = 'VS Code + 한국어 팩'; Desc = "winget $($WingetIds.vscode) + 확장 $VsCodeKoreanPack"
-    Check = { $false }    # 한국어 팩까지 확인해야 해서 Run 안에서 나눠 확인
+Add-Step @{ Key = 'vscode'; Name = 'VS Code + 확장·기본 설정'; Desc = "winget $($WingetIds.vscode) + 확장 $($VsCodeExtensions -join ', ') + 설정 파일이 없을 때만 기본 설정(터미널 PowerShell·한국어)"
+    Check = { $false }    # 확장·설정까지 확인해야 해서 Run 안에서 나눠 확인
     Run = {
         $r = 'OK'
         if ((Test-Cmd 'code') -or (Test-WingetInstalled $WingetIds.vscode)) { Say-Skip 'VS Code 는 이미 있습니다.'; $r = 'ALREADY' }
@@ -375,10 +431,27 @@ Add-Step @{ Key = 'vscode'; Name = 'VS Code + 한국어 팩'; Desc = "winget $($
             $c = Join-Path $env:LOCALAPPDATA 'Programs\Microsoft VS Code\bin\code.cmd'
             if (Test-Path $c) { $code = $c } else { $code = $null }
         } else { $code = $code.Source }
-        if (-not $code) { Say-Warn 'code 명령을 찾지 못해 한국어 팩은 건너뜁니다. VS Code 를 한 번 연 뒤 다시 실행하세요.'; return $r }
+        $enc = New-Object System.Text.UTF8Encoding $false
+        # 기본 설정 — 파일이 없을 때만 만든다 (있으면 손대지 않음)
+        $userDir = Join-Path $env:APPDATA 'Code\User'; $settings = Join-Path $userDir 'settings.json'
+        if (-not (Test-Path $settings)) {
+            New-Item -ItemType Directory -Force $userDir | Out-Null
+            [IO.File]::WriteAllText($settings, "{`r`n  `"terminal.integrated.enablePersistentSessions`": false,`r`n  `"terminal.integrated.defaultProfile.windows`": `"PowerShell`",`r`n  `"workbench.iconTheme`": `"material-icon-theme`"`r`n}`r`n", $enc)
+            Say-Ok '기본 설정: 터미널 PowerShell, 터미널 이어쓰기 끔, 아이콘 테마'; if ($r -eq 'ALREADY') { $r = 'OK' }
+        } else { Say-Skip 'VS Code 설정 파일이 이미 있어 그대로 둡니다.' }
+        $argv = Join-Path $env:USERPROFILE '.vscode\argv.json'
+        if (-not (Test-Path $argv)) {
+            New-Item -ItemType Directory -Force (Split-Path $argv) | Out-Null
+            [IO.File]::WriteAllText($argv, "{`r`n  `"locale`": `"ko`"`r`n}`r`n", $enc)
+            Say-Ok '화면 언어: 한국어'; if ($r -eq 'ALREADY') { $r = 'OK' }
+        }
+        if (-not $code) { Say-Warn 'code 명령을 찾지 못해 확장은 건너뜁니다. VS Code 를 한 번 연 뒤 다시 실행하세요.'; return $r }
         $ext = (& $code --list-extensions 2>$null) -join "`n"
-        if ($ext -match [regex]::Escape($VsCodeKoreanPack)) { Say-Skip '한국어 팩도 이미 있습니다.' }
-        else { & $code --install-extension $VsCodeKoreanPack --force | Out-Null; Say-Ok '한국어 팩 설치 (VS Code 를 다시 열면 한글 메뉴)'; if ($r -eq 'ALREADY') { $r = 'OK' } }
+        foreach ($e in $VsCodeExtensions) {
+            if ($ext -match ('(?im)^' + [regex]::Escape($e) + '$')) { Say-Skip "확장 이미 있음: $e"; continue }
+            & $code --install-extension $e --force 2>&1 | Out-Null
+            if ($LASTEXITCODE -eq 0) { Say-Ok "확장 설치: $e"; if ($r -eq 'ALREADY') { $r = 'OK' } } else { Say-Warn "확장 설치 실패: $e (나중에 VS Code 확장 탭에서 직접 설치)" }
+        }
         $r
     } }
 
@@ -407,13 +480,21 @@ Add-Step @{ Key = 'claude'; Name = 'Claude Code'; Desc = "공식 설치 명령: 
         Write-Log $r.Out
         Add-UserPath (Join-Path $env:USERPROFILE '.local\bin')
         $v = Invoke-ChildPs 'claude --version'
+        if ($v.Code -ne 0) {
+            Say-Warn '공식 설치 뒤 claude 가 실행되지 않습니다. npm 으로 대신 설치합니다.'
+            Install-NpmGlobal $ClaudeNpmPkg
+            $v = Invoke-ChildPs 'claude --version'
+        }
         if ($v.Code -ne 0) { throw "설치 후 claude --version 이 실행되지 않습니다. 새 창에서 다시 확인하세요. $($v.Out)" }
         Say-Ok "claude --version → $($v.Out)"; 'OK'
     } }
 
 Add-Step @{ Key = 'codex'; Name = 'Codex'; Optional = $true; Default = $false; Desc = "winget $($WingetIds.codex) (OpenAI 공식) — 확인 없이 실행하는 설정은 하지 않음"
     Check = { (Test-Cmd 'codex') -or (Test-WingetInstalled $WingetIds.codex) }
-    Run = { Install-Winget $WingetIds.codex } }
+    Run = {
+        try { Install-Winget $WingetIds.codex }
+        catch { Say-Warn "winget 설치 실패: $($_.Exception.Message) → npm 으로 대신 설치합니다."; Install-NpmGlobal $CodexNpmPkg; 'OK' }
+    } }
 
 Add-Step @{ Key = 'bypass'; Name = 'Claude·Codex 전역 bypass (묻지 않고 실행)'; Optional = $true; Default = $false
     Desc = 'Claude: ~\.claude\settings.json 에 bypassPermissions, Codex: ~\.codex\config.toml 에 approval_policy=never · sandbox_mode=danger-full-access (주의: 확인 없이 파일 수정·명령 실행. 원래 파일은 백업)'
@@ -537,6 +618,20 @@ Add-Step @{ Key = 'firewall'; Name = 'Tailscale 기기에만 개발 서버 열�
         if ($o -match 'ERROR\|(.+)') { throw $Matches[1].Trim() }
         if (-not (Get-NetFirewallRule -DisplayName $FirewallRuleName -ErrorAction SilentlyContinue)) { throw '규칙이 만들어지지 않았습니다.' }
         'OK'
+    } }
+
+Add-Step @{ Key = 'loginlink'; Name = '바탕화면 [호야 설치기 로그인]'; Optional = $true; Default = $true
+    Desc = '더블클릭하면 최신 설치기를 받아 로그인 → 작동 확인 → 프로그램 열기만 함 (-Login). 로그인마다 따로 물어봄'
+    Check = { Test-Path (Join-Path ([Environment]::GetFolderPath('Desktop')) '호야 설치기 로그인.lnk') }
+    Run = {
+        $desk = [Environment]::GetFolderPath('Desktop')
+        $sh = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $desk '호야 설치기 로그인.lnk'))
+        $sh.TargetPath = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $sh.Arguments = '-NoProfile -ExecutionPolicy Bypass -c "irm ' + $LatestPs1Url + ' -OutFile $env:TEMP\hoyakit.ps1; & $env:TEMP\hoyakit.ps1 -Login"'
+        $sh.WorkingDirectory = $env:USERPROFILE
+        $sh.Description = '호야 설치기 — 계정 로그인·작동 확인'
+        $sh.Save()
+        Say-Ok '바탕화면에 [호야 설치기 로그인] 을 만들었습니다.'; 'OK'
     } }
 
 Add-Step @{ Key = 'keyhelper'; Name = '키 등록 도우미 만들기'; Desc = "$KeyHelperPath + 바탕화면 바로가기 [SSH 키 등록]"
@@ -687,7 +782,8 @@ function Get-CodexConfigPath { $d = if ($env:CODEX_HOME) { $env:CODEX_HOME } els
 function Test-ClaudeBypassOn {
     $f = Join-Path $env:USERPROFILE '.claude\settings.json'
     if (-not (Test-Path $f)) { return $false }
-    try { return ((Get-Content $f -Raw | ConvertFrom-Json).permissions.defaultMode -eq 'bypassPermissions') } catch { return $false }
+    # 5.1 의 Get-Content 는 BOM 없는 UTF-8 한글을 깨뜨려 JSON 을 못 읽는다 → ReadAllText(UTF-8) 로 읽는다
+    try { $o = [IO.File]::ReadAllText($f) | ConvertFrom-Json; return (($o.permissions.defaultMode -eq 'bypassPermissions') -and ($o.skipDangerousModePermissionPrompt -eq $true)) } catch { return $false }
 }
 function Test-CodexBypassOn {
     $f = Get-CodexConfigPath
@@ -709,6 +805,9 @@ function Set-ClaudeBypassFile {
     if (-not ($obj.PSObject.Properties.Name -contains 'permissions')) { $obj | Add-Member -NotePropertyName permissions -NotePropertyValue (New-Object psobject) }
     if ($obj.permissions.PSObject.Properties.Name -contains 'defaultMode') { $obj.permissions.defaultMode = 'bypassPermissions' }
     else { $obj.permissions | Add-Member -NotePropertyName defaultMode -NotePropertyValue 'bypassPermissions' }
+    # 처음 켤 때 한 번 뜨는 bypass 경고 창도 건너뛴다
+    if ($obj.PSObject.Properties.Name -contains 'skipDangerousModePermissionPrompt') { $obj.skipDangerousModePermissionPrompt = $true }
+    else { $obj | Add-Member -NotePropertyName skipDangerousModePermissionPrompt -NotePropertyValue $true }
     [IO.File]::WriteAllText($f, ($obj | ConvertTo-Json -Depth 50), (New-Object System.Text.UTF8Encoding $false))
     Say-Ok "Claude 적용: $f"
     Say-Info '되돌리기: settings.json 에서 "defaultMode": "bypassPermissions" 줄을 지우거나 settings.json.backup 으로 덮어쓰기'
@@ -837,7 +936,7 @@ function Invoke-AccountLogins {
         $ok = $false; try { $ok = [bool](& $l.Test) } catch { Write-Log "로그인 확인 실패: $($l.Name) — $($_.Exception.Message)" }
         if ($ok) {
             Say-Skip "$($l.Name) — 이미 로그인돼 있습니다."
-            if ($k -eq 'github') { Set-GitIdentityFromGitHub }
+            if ($k -eq 'github') { [void](& gh auth setup-git 2>&1); Set-GitIdentityFromGitHub }
             Add-Result $label '이미 있음' ''; continue
         }
         Say ''
@@ -847,6 +946,10 @@ function Invoke-AccountLogins {
         try {
             & $l.Run
             Update-SessionPath
+            if ($k -eq 'codex' -and -not (& $l.Test)) {
+                Say-Warn '브라우저 로그인이 안 됐습니다. 코드 입력 방식으로 다시 합니다 (화면의 주소·코드를 브라우저에 입력).'
+                Invoke-OpenFirstUrl { $null | & codex login --device-auth }
+            }
             if (& $l.Test) {
                 Say-Ok "$($l.Name) 로그인 완료"
                 if ($k -eq 'github') { [void](& gh auth setup-git 2>&1); Set-GitIdentityFromGitHub }
@@ -897,13 +1000,13 @@ function Open-Apps {
 # ═══════════════════════════════════════════════════════════════
 #  역할별 순서
 # ═══════════════════════════════════════════════════════════════
-$BasicKeys = @('git', 'node', 'gh', 'vscode', 'python', 'vercel', 'supabase', 'claude', 'codex', 'bypass', 'shortcuts')
+$BasicKeys = @('git', 'gitsetup', 'node', 'npmpath', 'gh', 'vscode', 'python', 'vercel', 'supabase', 'claude', 'codex', 'bypass', 'shortcuts', 'loginlink')
 $Roles = [ordered]@{
     '기본'   = @{ Title = '기본 개발 도구만'; Steps = $BasicKeys; ClaudeSettings = $false }
     '작업PC' = @{ Title = '작업 PC (항상 켜 두고 에이전트가 실제로 도는 PC)'; ClaudeSettings = $true
                   Steps = $BasicKeys + @('herdr', 'herdrcore', 'sleep', 'sshd', 'password', 'tailscale', 'tslogin', 'firewall', 'keyhelper') }
     '조종PC' = @{ Title = '조종 PC (원격으로 지시만 하는 PC)'; ClaudeSettings = $false
-                  Steps = @('git', 'vscode', 'claude', 'bypass', 'shortcuts', 'tailscale', 'tslogin', 'herdr', 'sshkey', 'pubkey', 'remotekey', 'sshtest', 'herdrmachine') }
+                  Steps = @('git', 'gitsetup', 'vscode', 'claude', 'bypass', 'shortcuts', 'loginlink', 'tailscale', 'tslogin', 'herdr', 'sshkey', 'pubkey', 'remotekey', 'sshtest', 'herdrmachine') }
 }
 
 # ═══════════════════════════════════════════════════════════════
@@ -925,6 +1028,15 @@ if (-not $DryRun) { Say "  · 기록: $LogFile" 'Gray' }
 Say ''
 
 if ([Environment]::Is64BitOperatingSystem -eq $false) { Say-Fail '64비트 윈도우에서만 동작합니다.'; return }
+$build = [Environment]::OSVersion.Version.Build
+if ($build -lt $MinWinBuild) { Say-Fail "윈도우가 너무 오래됐습니다 (빌드 $build). 윈도우 10 1809(빌드 $MinWinBuild) 이상으로 업데이트한 뒤 실행하세요."; return }
+foreach ($scope in 'MachinePolicy', 'UserPolicy') {
+    $pol = "$(Get-ExecutionPolicy -Scope $scope)"
+    if ($pol -in @('Restricted', 'AllSigned')) {
+        Say-Warn "회사(그룹) 정책이 스크립트 실행을 막고 있습니다 ($scope = $pol). 일부 설치가 실패할 수 있어요."
+        Say-Info '막히면 IT 담당자에게 PowerShell 스크립트 실행 허용을 요청하세요.'
+    }
+}
 
 if ($Login) {
     Invoke-AccountLogins

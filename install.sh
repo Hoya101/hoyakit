@@ -17,12 +17,15 @@
 
 # ═══ 설치 목록 — Homebrew 이름은 2026-12-20 formulae.brew.sh 에서 확인함 ═══
 BREW_INSTALL_URL='https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh'
-CLAUDE_INSTALL_CMD='curl -fsSL https://claude.ai/install.sh | bash'                 # Claude Code 공식
-HERDR_INSTALL_CMD='curl -fsSL https://releases.herdr.dev/app/install.sh | sh'      # herdr.dev/download
+CLAUDE_INSTALL_CMD='curl -fsSL --retry 3 https://claude.ai/install.sh | bash'                 # Claude Code 공식
+HERDR_INSTALL_CMD='curl -fsSL --retry 3 https://releases.herdr.dev/app/install.sh | sh'      # herdr.dev/download
 F_GIT='git'; F_NODE='node'; F_GH='gh'; F_PYTHON='python@3.12'
 F_SUPABASE='supabase/tap/supabase'                                                 # Supabase 공식 맥 설치 방법
 C_VSCODE='visual-studio-code'; C_TAILSCALE='tailscale-app'; C_CODEX='codex'
 VSCODE_KO='MS-CEINTL.vscode-language-pack-ko'
+VSCODE_EXTS="$VSCODE_KO pkief.material-icon-theme openai.chatgpt anthropic.claude-code"   # 한국어·아이콘·Codex·Claude Code
+CLAUDE_NPM='@anthropic-ai/claude-code'; CODEX_NPM='@openai/codex'                        # 공식 설치가 실패할 때만 쓰는 대안
+LATEST_SH_URL='https://github.com/Hoya101/hoyakit/releases/latest/download/install.sh'
 CLAUDE_RULE_TITLE='## 개발 서버 실행 규칙'
 
 KIT_HOME="$HOME/.hoyakit"
@@ -117,6 +120,12 @@ load_brew() {
 }
 brew_formula() { brew install "$1" || { ERR="brew install $1 실패"; return 1; }; }
 brew_cask()    { brew install --cask "$1" || { ERR="brew install --cask $1 실패"; return 1; }; }
+npm_global() {
+  have npm || { ERR='npm 이 없어 대안 설치도 못 합니다. Node.js 를 먼저 설치하세요.'; return 1; }
+  info "대안 설치: npm install -g $1"
+  npm install -g "$1" || { ERR="npm 대안 설치도 실패했습니다: $1"; return 1; }
+  hash -r 2>/dev/null; return 0
+}
 ts_cli() {
   if have tailscale; then echo tailscale
   elif [ -x /Applications/Tailscale.app/Contents/MacOS/Tailscale ]; then echo /Applications/Tailscale.app/Contents/MacOS/Tailscale
@@ -202,7 +211,9 @@ meta() {
     git)       echo "Git^brew install $F_GIT (Xcode 명령줄 도구의 git 이 있으면 건너뜀)^0^0^y^" ;;
     node)      echo "Node.js^brew install $F_NODE — 웹 프로그램 실행 도구 (npm 포함)^0^0^y^" ;;
     gh)        echo "GitHub CLI^brew install $F_GH^0^0^y^" ;;
-    vscode)    echo "VS Code + 한국어 팩^brew install --cask $C_VSCODE + 확장 $VSCODE_KO^0^0^y^" ;;
+    vscode)    echo "VS Code + 확장·기본 설정^brew install --cask $C_VSCODE + 확장 $VSCODE_EXTS + 설정 파일이 없을 때만 기본 설정(한국어 등)^0^0^y^" ;;
+    gitsetup)  echo "Git 기본 설정^처음 만드는 저장소의 기본 브랜치 이름이 비어 있으면 main 으로 (GitHub 기본값과 같게)^0^0^y^" ;;
+    loginlink) echo "데스크탑 [호야 설치기 로그인]^더블클릭하면 최신 설치기를 받아 로그인 → 작동 확인 → 프로그램 열기만 함 (--login). 로그인마다 따로 물어봄^0^1^y^" ;;
     python)    echo "Python 3.12^brew install $F_PYTHON^0^1^y^" ;;
     vercel)    echo "Vercel CLI^npm i -g vercel — 웹사이트 배포 도구 (Node.js 필요)^0^1^y^" ;;
     supabase)  echo "Supabase CLI^brew install $F_SUPABASE (Supabase 공식 맥 설치 방법)^0^1^y^" ;;
@@ -234,7 +245,9 @@ check() {
     git)       have git ;;
     node)      have node ;;
     gh)        have gh ;;
-    vscode)    return 1 ;;   # 한국어 팩까지 보려고 실행 단계에서 나눠 확인
+    vscode)    return 1 ;;
+    gitsetup)  ! have git || [ -n "$(git config --global --get init.defaultBranch)" ] ;;
+    loginlink) [ -f "$HOME/Desktop/호야 설치기 로그인.command" ] ;;   # 한국어 팩까지 보려고 실행 단계에서 나눠 확인
     python)    have python3.12 ;;
     vercel)    have vercel ;;
     supabase)  have supabase ;;
@@ -273,7 +286,7 @@ run() {
     gh)        brew_formula "$F_GH" || return 1 ;;
     python)    brew_formula "$F_PYTHON" || return 1 ;;
     supabase)  brew_formula "$F_SUPABASE" || return 1 ;;
-    codex)     brew_cask "$C_CODEX" || return 1 ;;
+    codex)     brew_cask "$C_CODEX" || { warn "brew 설치 실패 → npm 으로 대신 설치합니다."; npm_global "$CODEX_NPM" || return 1; } ;;
     bypass)
       have python3 || { ERR='python3 가 없어 설정 파일을 안전하게 고칠 수 없습니다.'; return 1; }
       local did=0
@@ -292,22 +305,43 @@ run() {
       info '새 터미널 창(VS Code 터미널 포함)부터 됩니다. 되돌리기: ~/.zshrc 에서 alias cc= · alias cx= 줄을 지우세요.' ;;
     tailscale) brew_cask "$C_TAILSCALE" || return 1 ;;
     vscode)
-      local r=0 code
+      local r=0 code e exts ud="$HOME/Library/Application Support/Code/User"
       if [ -d "/Applications/Visual Studio Code.app" ] || have code; then skip 'VS Code 는 이미 있습니다.'; r=10
       else brew_cask "$C_VSCODE" || return 1; fi
+      # 기본 설정 — 파일이 없을 때만 만든다 (있으면 손대지 않음)
+      if [ ! -f "$ud/settings.json" ]; then
+        mkdir -p "$ud"
+        printf '{\n  "terminal.integrated.enablePersistentSessions": false,\n  "workbench.iconTheme": "material-icon-theme"\n}\n' > "$ud/settings.json"
+        ok '기본 설정: 터미널 이어쓰기 끔, 아이콘 테마'; r=0
+      else skip 'VS Code 설정 파일이 이미 있어 그대로 둡니다.'; fi
+      if [ ! -f "$HOME/.vscode/argv.json" ]; then
+        mkdir -p "$HOME/.vscode"; printf '{\n  "locale": "ko"\n}\n' > "$HOME/.vscode/argv.json"; ok '화면 언어: 한국어'; r=0
+      fi
       code=$(command -v code 2>/dev/null)
       [ -z "$code" ] && code="/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"
-      if [ ! -x "$code" ]; then warn 'code 명령을 찾지 못해 한국어 팩은 건너뜁니다.'; return $r; fi
-      if "$code" --list-extensions 2>/dev/null | grep -qi "^$VSCODE_KO$"; then skip '한국어 팩도 이미 있습니다.'
-      else "$code" --install-extension "$VSCODE_KO" --force >/dev/null 2>&1 && { ok '한국어 팩 설치 (VS Code 를 다시 열면 한글 메뉴)'; r=0; }; fi
+      if [ ! -x "$code" ]; then warn 'code 명령을 찾지 못해 확장은 건너뜁니다. VS Code 를 한 번 연 뒤 다시 실행하세요.'; return $r; fi
+      exts=$("$code" --list-extensions 2>/dev/null)
+      for e in $VSCODE_EXTS; do
+        if printf '%s\n' "$exts" | grep -qix "$e"; then skip "확장 이미 있음: $e"; continue; fi
+        if "$code" --install-extension "$e" --force >/dev/null 2>&1; then ok "확장 설치: $e"; r=0; else warn "확장 설치 실패: $e (나중에 VS Code 확장 탭에서 직접 설치)"; fi
+      done
       return $r ;;
-    vercel)
-      have npm || { ERR='npm 이 없습니다. Node.js 를 먼저 설치하세요.'; return 1; }
-      npm install -g vercel || { ERR='npm 설치가 오류로 끝났습니다.'; return 1; } ;;
+    gitsetup)
+      have git || return 11
+      git config --global init.defaultBranch main && ok '기본 브랜치: main' ;;
+    loginlink)
+      local lf="$HOME/Desktop/호야 설치기 로그인.command"
+      printf '#!/bin/bash\n/bin/bash -c "$(curl -fsSL --retry 3 %s)" -- --login\n' "$LATEST_SH_URL" > "$lf" && chmod +x "$lf" || { ERR='데스크탑에 파일을 만들지 못했습니다.'; return 1; }
+      ok '데스크탑에 [호야 설치기 로그인.command] 를 만들었습니다 (더블클릭).' ;;
     claude)
-      bash -c "$CLAUDE_INSTALL_CMD" || { ERR='Claude Code 설치 명령이 오류로 끝났습니다.'; return 1; }
+      bash -c "$CLAUDE_INSTALL_CMD" || warn 'Claude Code 공식 설치 명령이 오류로 끝났습니다.'
       ensure_local_bin
-      local v; v=$(claude --version 2>&1) || { ERR="설치 후 claude --version 이 실행되지 않습니다. 새 창에서 확인하세요. $v"; return 1; }
+      local v
+      if ! v=$(claude --version 2>&1); then
+        warn '공식 설치 뒤 claude 가 실행되지 않습니다. npm 으로 대신 설치합니다.'
+        npm_global "$CLAUDE_NPM" || return 1
+        v=$(claude --version 2>&1) || { ERR="설치 후 claude --version 이 실행되지 않습니다. 새 창에서 확인하세요. $v"; return 1; }
+      fi
       ok "claude --version → $v" ;;
     herdr)
       sh -c "$HERDR_INSTALL_CMD" || { ERR='Herdr 설치 명령이 오류로 끝났습니다.'; return 1; }
@@ -432,7 +466,7 @@ read_work_addr() {
 
 # ═══ Claude Code 전역 설정 (선택, 기본값 꺼짐) ═══
 # ═══ 전역 bypass (선택 단계 bypass 에서 씀) ═══
-claude_bypass_on() { grep -qs '"defaultMode": *"bypassPermissions"' "$HOME/.claude/settings.json"; }
+claude_bypass_on() { grep -qs '"defaultMode": *"bypassPermissions"' "$HOME/.claude/settings.json" && grep -qs '"skipDangerousModePermissionPrompt": *true' "$HOME/.claude/settings.json"; }
 codex_bypass_on() {
   local f="${CODEX_HOME:-$HOME/.codex}/config.toml" top
   top=$(awk '/^[[:space:]]*\[/{exit} {print}' "$f" 2>/dev/null)
@@ -455,6 +489,7 @@ perm = d.setdefault('permissions', {})
 if not isinstance(perm, dict):
     sys.exit('permissions 형식이 예상과 다릅니다')
 perm['defaultMode'] = 'bypassPermissions'
+d['skipDangerousModePermissionPrompt'] = True   # 처음 켤 때 한 번 뜨는 bypass 경고 창도 건너뛴다
 open(p, 'w', encoding='utf-8').write(json.dumps(d, ensure_ascii=False, indent=2) + '\n')
 PY
   ok "Claude 적용: $f"
@@ -567,7 +602,7 @@ account_logins() {
     any=1; name=$(login_name $k); label="로그인: $name"
     if login_test $k; then
       skip "$name — 이미 로그인돼 있습니다."
-      [ $k = github ] && git_identity_from_github
+      [ $k = github ] && { gh auth setup-git >/dev/null 2>&1; git_identity_from_github; }
       add_result "$label" '이미 있음'; continue
     fi
     say ''
@@ -575,6 +610,10 @@ account_logins() {
     [ "$DRYRUN" = 1 ] && { add_result "$label" '미리보기'; continue; }
     info "$(login_hint $k)"
     login_run $k
+    if [ $k = codex ] && ! login_test codex; then
+      warn '브라우저 로그인이 안 됐습니다. 코드 입력 방식으로 다시 합니다 (화면의 주소·코드를 브라우저에 입력).'
+      codex login --device-auth </dev/null 2>&1 | open_first_url
+    fi
     if login_test $k; then
       ok "$name 로그인 완료"
       [ $k = github ] && { gh auth setup-git >/dev/null 2>&1; git_identity_from_github; }
@@ -647,10 +686,10 @@ show_results() {
 }
 
 # ═══ 역할별 순서 ═══
-BASIC='clt brew git node gh vscode python vercel supabase claude codex bypass shortcuts'
+BASIC='clt brew git gitsetup node gh vscode python vercel supabase claude codex bypass shortcuts loginlink'
 STEPS_BASIC="$BASIC"
 STEPS_WORK="$BASIC herdr herdrcore sleep remote tailscale tslogin keyhelper"
-STEPS_CONTROL='clt brew git vscode claude bypass shortcuts tailscale tslogin herdr sshkey pubkey remotekey sshtest herdrmachine'
+STEPS_CONTROL='clt brew git gitsetup vscode claude bypass shortcuts loginlink tailscale tslogin herdr sshkey pubkey remotekey sshtest herdrmachine'
 ALL_KEYS="$BASIC herdr herdrcore sleep remote tailscale tslogin keyhelper sshkey pubkey remotekey sshtest herdrmachine"
 
 # ═══ 시작 ═══
