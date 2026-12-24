@@ -38,13 +38,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -c "irm https://github.com/Hoya101
 |---|---|
 | `-Role 작업PC` / `조종PC` / `기본` | 메뉴 없이 바로 실행 (강의 때 빠르게) |
 | `-DryRun` | 아무것도 설치·변경하지 않고 할 일만 보여 줌 |
-| `-Login` (맥 `--login`) | 설치는 건너뛰고 계정 로그인 → 작동 확인 → Herdr·VS Code 열기만 함 |
+| `-Login` (맥 `--login`) | 설치는 건너뛰고 계정 로그인·**계정 바꾸기** → 작동 확인 → Herdr·VS Code 열기만 함 |
 | `-ExportKeyHelper 경로` | 키등록.ps1 만 저장 (개발용) |
 
 예) `실행.bat -DryRun -Role 작업PC`
 
 설치가 끝나면 자동으로 이어서 한다:
 1. **계정 로그인** — 깔린 도구 중 로그인 안 된 것만 묻는다 (Claude Code, GitHub, Vercel, Supabase, Codex). 각 도구의 공식 로그인 명령(브라우저 승인)을 쓰고, 설치기는 비밀번호·토큰을 보지 않는다. GitHub 로그인 뒤 git 이름·이메일이 비어 있으면 GitHub 계정 이름과 noreply 주소로 채운다.
+   - **계정 바꾸기** — 이미 로그인된 계정을 보여 주고 다른 사람 계정이면 로그아웃 → 다시 로그인한다 (위 5개 + Tailscale, 기본값 아니오). Tailscale 주소가 바뀌면 CLAUDE.md 의 개발 서버 주소도 고친다. 계정 이름은 기록 파일에 남기지 않는다.
 2. **작동 확인** — 새 창과 같은 조건에서 도구마다 버전을 찍어 본다.
 3. **프로그램 열기** — Herdr·VS Code 를 열지 묻는다.
 

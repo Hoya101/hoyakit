@@ -8,7 +8,7 @@
 #  옵션
 #    --role 작업PC | 조종PC | 기본   메뉴 없이 바로 그 역할로 실행 (work / control / basic 도 됨)
 #    --dry-run                      아무것도 설치·변경하지 않고 할 일만 보여 줌
-#    --login                        설치는 건너뛰고 계정 로그인 → 작동 확인 → 프로그램 열기만 함
+#    --login                        설치는 건너뛰고 계정 로그인·계정 바꾸기 → 작동 확인 → 프로그램 열기만 함
 #
 #  하지 않는 것: 되돌릴 수 없는 시스템 설정 변경, 비밀번호·토큰 입력받기/저장(관리자 비밀번호는
 #               macOS 의 sudo 가 직접 묻는다), 동의 없는 bypass 설정, 외부로 정보 전송.
@@ -616,38 +616,167 @@ git_identity_from_github() {
   [ -n "$(git config --global --get user.email)" ] || git config --global user.email "$id+$login@users.noreply.github.com"
   ok "git 이름·이메일을 GitHub 계정($login)으로 맞췄습니다."
 }
+# 지금 연결된 계정 이름. 알려 주지 않는 도구(Supabase·Codex)는 빈 글자
+login_account() {
+  case "$1" in
+    claude)    claude auth status </dev/null 2>/dev/null | sed -n 's/.*"email": *"\([^"]*\)".*/\1/p' | head -1 ;;
+    github)    gh api user --jq .login 2>/dev/null ;;
+    vercel)    vercel whoami </dev/null 2>/dev/null | tail -1 ;;
+    tailscale) "$(ts_cli)" status --peers=false 2>/dev/null | awk '/^100\./ {print $3; exit}' ;;
+  esac
+}
+login_site() { case "$1" in claude) echo claude.ai ;; github) echo github.com ;; vercel) echo vercel.com ;; supabase) echo supabase.com ;; codex) echo chatgpt.com ;; tailscale) echo login.tailscale.com ;; esac; }
+login_logout() {  # login_logout 도구 지금계정
+  case "$1" in
+    claude)   claude auth logout ;;
+    github)   if [ -n "$2" ]; then gh auth logout --hostname github.com --user "$2"; else gh auth logout --hostname github.com; fi ;;
+    vercel)   vercel logout ;;
+    supabase) supabase logout --yes ;;
+    codex)    codex logout ;;
+  esac </dev/null >/dev/null 2>&1
+}
+# 로그인 한 번 하고 확인까지. 되면 0. 결과는 표에 적는다
+one_login() {
+  local k="$1" name label
+  name=$(login_name $k); label="로그인: $name"
+  info "$(login_hint $k)"
+  login_run $k
+  if [ $k = codex ] && ! login_test codex; then
+    warn '브라우저 로그인이 안 됐습니다. 코드 입력 방식으로 다시 합니다 (화면의 주소·코드를 브라우저에 입력).'
+    codex login --device-auth </dev/null 2>&1 | open_first_url
+  fi
+  if login_test $k; then
+    ok "$name 로그인 완료"
+    [ $k = github ] && { gh auth setup-git >/dev/null 2>&1; git_identity_from_github; }
+    add_result "$label" '설치됨' '로그인 완료'; return 0
+  fi
+  warn "$name 로그인이 확인되지 않습니다."; add_result "$label" '실패' '로그인 확인 안 됨 — --login 으로 다시'; return 1
+}
+
+# ── 계정 바꾸기: 로그아웃 → 다시 로그인. 계정 이름은 화면에만 보이고 기록 파일에는 남기지 않는다 ──
+switch_login() {  # switch_login 도구 예전계정
+  local k="$1" old="$2" name now last
+  name=$(login_name $k)
+  say ''; say "${C}    [$name] 계정 바꾸기${N}"
+  if ! login_logout $k "$old"; then
+    bad "$name 로그아웃이 안 됐습니다. 계정을 바꾸지 않았습니다."; add_result "로그인: $name" '실패' '로그아웃 실패 — 계정 그대로'; return
+  fi
+  ok '로그아웃했습니다. 이제 바꿀 계정으로 로그인하세요.'
+  one_login $k || return
+  now=$(login_account $k)
+  [ -n "$now" ] && printf '      지금 계정: %s\n' "$now"
+  if [ -n "$now" ] && [ "$now" = "$old" ]; then
+    warn "아까와 같은 계정입니다. 브라우저에서 $(login_site $k) 를 로그아웃한 뒤 다시 하세요."
+    last=$((${#RES_N[@]}-1)); RES_S[$last]='실패'; RES_M[$last]='같은 계정으로 다시 연결됨'; return
+  fi
+  [ $k = github ] && update_git_identity
+  return 0
+}
+update_git_identity() {
+  # 커밋에 남는 이름이 예전 계정 것일 수 있어 묻고 바꾼다
+  local login id mail n m
+  have git || return 0
+  login=$(gh api user --jq .login 2>/dev/null); id=$(gh api user --jq .id 2>/dev/null)
+  case "$login" in ''|*[!A-Za-z0-9-]*) return 0 ;; esac
+  case "$id" in ''|*[!0-9]*) return 0 ;; esac
+  mail="$id+$login@users.noreply.github.com"
+  n=$(git config --global --get user.name); m=$(git config --global --get user.email)
+  [ "$n" = "$login" ] && [ "$m" = "$mail" ] && return 0
+  printf '      커밋에 남는 이름·이메일: %s <%s>\n' "$n" "$m"
+  ask_yn '이것도 새 GitHub 계정으로 바꿀까요? (본인 것이 맞으면 n)' n || return 0
+  git config --global user.name "$login"; git config --global user.email "$mail"
+  ok 'git 이름·이메일을 새 계정으로 바꿨습니다.'
+}
+switch_tailscale() {  # switch_tailscale 예전계정
+  local old="$1" label='로그인: Tailscale' tsc oldip ip now
+  say ''; say "${C}    [Tailscale] 계정 바꾸기${N}"
+  if [ -n "${SSH_CONNECTION:-}" ]; then
+    warn '원격(SSH)으로 접속 중이라 하지 않습니다. 로그아웃하면 접속이 끊깁니다. 이 Mac 앞에서 다시 실행하세요.'
+    add_result "$label" '건너뜀' '원격 접속 중'; return
+  fi
+  warn '바꾸는 동안 이 Mac 으로의 원격 접속이 끊기고, 이 Mac 의 100.x 주소가 바뀔 수 있습니다.'
+  ask_yn '계속할까요?' n || { add_result "$label" '건너뜀' '선택 안 함'; return; }
+  tsc=$(ts_cli); oldip=$(ts_ip)
+  if ! "$tsc" logout </dev/null >/dev/null 2>&1; then
+    bad 'Tailscale 로그아웃이 안 됐습니다. 메뉴 막대의 Tailscale 아이콘에서 직접 바꿔 주세요.'
+    add_result "$label" '실패' '로그아웃 실패 — 계정 그대로'; return
+  fi
+  ok '로그아웃했습니다. 이제 바꿀 계정으로 로그인하세요.'
+  "$tsc" login --timeout 10m 2>&1 | open_first_url
+  ip=$(ts_ip)
+  if [ -z "$ip" ]; then
+    info '메뉴 막대의 Tailscale 아이콘 → Log in 으로 로그인하세요.'
+    wait_enter '로그인을 마쳤으면 Enter'
+    ip=$(ts_ip)
+  fi
+  [ -n "$ip" ] || { warn 'Tailscale 로그인이 확인되지 않습니다.'; add_result "$label" '실패' '메뉴 막대 아이콘 → Log in 으로 다시'; return; }
+  TS_IP="$ip"; now=$(login_account tailscale)
+  [ -n "$now" ] && printf '      지금 계정: %s\n' "$now"
+  if [ -n "$now" ] && [ "$now" = "$old" ]; then
+    warn '아까와 같은 계정으로 보입니다. 로그인 화면에서 다른 계정을 고르세요.'
+    add_result "$label" '실패' '같은 계정으로 다시 연결됨'
+  else
+    ok "Tailscale 로그인 완료 — 이 Mac 주소: $ip"
+    info '예전 계정 주인은 Tailscale 관리 화면(login.tailscale.com)에서 이 Mac 을 지우는 게 안전합니다.'
+    add_result "$label" '설치됨' "로그인 완료 · 주소 $ip"
+  fi
+  if [ -n "$oldip" ] && [ "$oldip" != "$ip" ]; then
+    update_rule_ip "$oldip" "$ip"
+    warn "주소가 $oldip → $ip 로 바뀌었습니다. 다른 기기(조종 PC·휴대폰)에 적어 둔 주소도 바꾸세요."
+  fi
+}
+update_rule_ip() {
+  # 설치기가 CLAUDE.md 에 넣은 개발 서버 주소만 새 주소로 바꾼다
+  local f="$HOME/.claude/CLAUDE.md" t
+  grep -qsF "http://$1:포트" "$f" || return 0
+  t=$(mktemp) || return 0
+  if sed "s#http://${1//./\\.}:포트#http://$2:포트#g" "$f" > "$t" && cat "$t" > "$f"; then ok "CLAUDE.md 의 개발 서버 주소도 $2 로 바꿨습니다."; else warn 'CLAUDE.md 주소를 못 바꿨습니다.'; fi
+  rm -f "$t"
+}
+SWITCHED=''
+account_switch() {  # account_switch 로그인된도구들… — 계정을 보여 주고 바꿀 것만 바꾼다
+  local k i keys=() names=() accts=() pick=()
+  for k in "$@"; do keys+=("$k"); names+=("$(login_name $k)"); accts+=("$(login_account $k)"); done
+  if [ -n "$(ts_ip)" ]; then keys+=(tailscale); names+=(Tailscale); accts+=("$(login_account tailscale)"); fi
+  [ ${#keys[@]} -gt 0 ] || return 0
+  info '이미 로그인된 계정:'
+  for i in "${!keys[@]}"; do printf '        %-16s %s\n' "${names[$i]}" "${accts[$i]:-(계정 이름은 확인 못 함)}"; done
+  ask_yn '다른 사람 계정이 있나요? 바꿀 게 있으면 y' n || return 0
+  for i in "${!keys[@]}"; do ask_yn "${names[$i]} 계정을 바꿀까요?" n && pick+=("$i"); done
+  [ ${#pick[@]} -gt 0 ] || return 0
+  say ''
+  warn '먼저 브라우저에서 아래 사이트를 로그아웃하세요. 안 하면 같은 계정으로 또 연결됩니다.'
+  for i in "${pick[@]}"; do info "· $(login_site ${keys[$i]})"; done
+  for i in "${pick[@]}"; do case "${keys[$i]}" in vercel|supabase|tailscale) info '· 구글·GitHub 버튼으로 로그인한다면 그쪽 계정도 확인하세요.'; break ;; esac; done
+  wait_enter '로그아웃했으면 Enter'
+  for i in "${pick[@]}"; do
+    SWITCHED="$SWITCHED ${keys[$i]} "
+    if [ "${keys[$i]}" = tailscale ]; then switch_tailscale "${accts[$i]}"; else switch_login "${keys[$i]}" "${accts[$i]}"; fi
+  done
+}
 account_logins() {
-  local k name label any=0
+  local k name label any=0 in=' '
   say ''; say "${G}  ── 계정 로그인 ──${N}"
-  info '깔린 도구 중 아직 로그인 안 된 것만 묻습니다. 나중에 하려면 --login 옵션으로 다시 실행하세요.'
+  info '로그인 안 된 것은 로그인하고, 잘못 연결된 계정은 바꿀 수 있습니다. 나중에 하려면 --login 옵션으로 다시 실행하세요.'
   load_brew >/dev/null 2>&1
+  for k in $LOGIN_KEYS; do have "$(login_exe $k)" && login_test $k && in="$in$k "; done
+  account_switch $in
   for k in $LOGIN_KEYS; do
     have "$(login_exe $k)" || continue
     any=1; name=$(login_name $k); label="로그인: $name"
-    if login_test $k; then
+    case "$SWITCHED" in *" $k "*) continue ;; esac
+    case "$in" in *" $k "*)
       skip "$name — 이미 로그인돼 있습니다."
       if [ $k = github ]; then
         if [ "$DRYRUN" = 1 ]; then info '(할 일) gh auth setup-git — git 이 GitHub 로그인을 쓰게 연결'; else gh auth setup-git >/dev/null 2>&1; fi
         git_identity_from_github
       fi
-      add_result "$label" '이미 있음'; continue
-    fi
+      add_result "$label" '이미 있음'; continue ;;
+    esac
     say ''
     ask_yn "$name 에 로그인할까요?" y || { add_result "$label" '건너뜀' '나중에 --login'; continue; }
     [ "$DRYRUN" = 1 ] && { add_result "$label" '미리보기'; continue; }
-    info "$(login_hint $k)"
-    login_run $k
-    if [ $k = codex ] && ! login_test codex; then
-      warn '브라우저 로그인이 안 됐습니다. 코드 입력 방식으로 다시 합니다 (화면의 주소·코드를 브라우저에 입력).'
-      codex login --device-auth </dev/null 2>&1 | open_first_url
-    fi
-    if login_test $k; then
-      ok "$name 로그인 완료"
-      [ $k = github ] && { gh auth setup-git >/dev/null 2>&1; git_identity_from_github; }
-      add_result "$label" '설치됨' '로그인 완료'
-    else
-      warn "$name 로그인이 확인되지 않습니다."; add_result "$label" '실패' '로그인 확인 안 됨 — --login 으로 다시'
-    fi
+    one_login $k
   done
   [ $any = 1 ] || skip '로그인할 도구가 없습니다.'
 }

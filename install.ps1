@@ -7,7 +7,7 @@
   옵션
     -Role 작업PC | 조종PC | 기본   메뉴 없이 바로 그 역할로 실행
     -DryRun                       아무것도 설치·변경하지 않고 할 일만 보여 줌
-    -Login                        설치는 건너뛰고 계정 로그인 → 작동 확인 → 프로그램 열기만 함
+    -Login                        설치는 건너뛰고 계정 로그인·계정 바꾸기 → 작동 확인 → 프로그램 열기만 함
     -ExportKeyHelper 경로          키등록.ps1 을 그 경로로 저장만 하고 끝냄(개발용)
 
   하지 않는 것: 되돌릴 수 없는 시스템 설정 변경, 비밀번호·토큰 입력받기/저장, 동의 없는 bypass 설정,
@@ -370,7 +370,7 @@ function Get-TailscaleIp {
         if (Test-Path $p) { $ts = $p } else { return $null }
     } else { $ts = $ts.Source }
     try {
-        $ip = (& $ts ip -4 2>$null | Select-Object -First 1)
+        $ip = @(& $ts ip -4 2>$null)[0]   # Select-Object -First 1 은 종료 코드를 -1 로 만들 때가 있어 쓰지 않는다
         if ($LASTEXITCODE -eq 0 -and $ip -match '^100\.') { return $ip.Trim() }
     } catch {}
     return $null
@@ -937,19 +937,27 @@ function Test-QuietExit([string]$Exe, [string[]]$Arguments) {
 $Logins = [ordered]@{
     claude   = @{ Name = 'Claude Code'; Exe = 'claude'; Hint = '브라우저가 저절로 열려요 → Claude 계정으로 승인. 코드가 나오면 이 창에 붙여 넣고 Enter.'
                   Test = { ((& claude auth status 2>$null | Out-String) -match '"loggedIn"\s*:\s*true') }
-                  Run  = { [void](Start-InConsole 'claude' @('auth', 'login')) } }
+                  Run  = { [void](Start-InConsole 'claude' @('auth', 'login')) }
+                  Account = { (& claude auth status 2>$null | Out-String | ConvertFrom-Json).email }
+                  Logout = { Test-QuietExit 'claude' @('auth', 'logout') }; Site = 'claude.ai' }
     github   = @{ Name = 'GitHub'; Exe = 'gh'; Hint = '브라우저가 저절로 열려요 → 코드는 이미 복사돼 있으니 붙여 넣고(Ctrl+V) 승인.'
                   Test = { Test-QuietExit 'gh' @('auth', 'status', '--hostname', 'github.com') }
-                  Run  = { Invoke-OpenFirstUrl { "`n" | & gh auth login --hostname github.com --git-protocol https --web --clipboard } } }
+                  Run  = { Invoke-OpenFirstUrl { "`n" | & gh auth login --hostname github.com --git-protocol https --web --clipboard } }
+                  Account = { & gh api user --jq .login 2>$null }
+                  Logout = { param($a) $x = @('auth', 'logout', '--hostname', 'github.com'); if ($a) { $x += @('--user', $a) }; Test-QuietExit 'gh' $x }; Site = 'github.com' }
     vercel   = @{ Name = 'Vercel'; Exe = 'vercel'; Hint = '브라우저가 저절로 열려요 → Continue with GitHub 등으로 로그인 → 승인.'
                   Test = { Test-QuietExit 'vercel.cmd' @('whoami') }
-                  Run  = { Invoke-OpenFirstUrl { $null | & vercel.cmd login } } }
+                  Run  = { Invoke-OpenFirstUrl { $null | & vercel.cmd login } }
+                  Account = { $null | & vercel.cmd whoami 2>$null | Select-Object -Last 1 }
+                  Logout = { Test-QuietExit 'vercel.cmd' @('logout') }; Site = 'vercel.com' }
     supabase = @{ Name = 'Supabase'; Exe = 'supabase'; Hint = 'Enter 한 번 → 브라우저가 열리면 로그인 → 나온 확인 코드를 이 창에 붙여 넣고 Enter. (Supabase 는 이 방식만 돼요)'
                   Test = { Test-QuietExit 'supabase' @('projects', 'list') }
-                  Run  = { [void](Start-InConsole 'supabase' @('login')) } }
+                  Run  = { [void](Start-InConsole 'supabase' @('login')) }
+                  Logout = { Test-QuietExit 'supabase' @('logout', '--yes') }; Site = 'supabase.com' }
     codex    = @{ Name = 'Codex (ChatGPT)'; Exe = 'codex'; Hint = '브라우저가 저절로 열려요 → ChatGPT 계정으로 로그인.'
                   Test = { Test-Path (Join-Path $(if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE '.codex' }) 'auth.json') }
-                  Run  = { [void](Start-InConsole 'codex' @('login')) } }
+                  Run  = { [void](Start-InConsole 'codex' @('login')) }
+                  Logout = { Test-QuietExit 'codex' @('logout') }; Site = 'chatgpt.com' }
 }
 
 function Set-GitIdentityFromGitHub {
@@ -966,20 +974,172 @@ function Set-GitIdentityFromGitHub {
     Say-Ok "git 이름·이메일을 GitHub 계정($login)으로 맞췄습니다."
 }
 
+function Get-LoginAccount([string]$Key) {
+    # 지금 연결된 계정 이름. 알려 주지 않는 도구(Supabase·Codex)는 빈 글자
+    $ErrorActionPreference = 'Continue'
+    if (-not $Logins[$Key].Account) { return '' }
+    try { return ("$(& $Logins[$Key].Account)").Trim() } catch { return '' }
+}
+function Get-TailscaleExe {
+    $c = Get-Command tailscale -ErrorAction SilentlyContinue
+    if ($c) { return $c.Source }
+    $p = Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'
+    if (Test-Path $p) { return $p }
+    return $null
+}
+function Get-TailscaleAccount {
+    $ErrorActionPreference = 'Continue'
+    try {
+        $st = & (Get-TailscaleExe) status --json --peers=false 2>$null | Out-String | ConvertFrom-Json
+        return "$($st.User."$($st.Self.UserID)".LoginName)"
+    } catch { return '' }
+}
+
+function Invoke-OneLogin([string]$Key) {
+    # 로그인 한 번 하고 확인까지. 결과는 표에 적는다
+    $l = $Logins[$Key]; $label = "로그인: $($l.Name)"
+    Say-Info $l.Hint
+    try {
+        & $l.Run
+        Update-SessionPath
+        if ($Key -eq 'codex' -and -not (& $l.Test)) {
+            Say-Warn '브라우저 로그인이 안 됐습니다. 코드 입력 방식으로 다시 합니다 (화면의 주소·코드를 브라우저에 입력).'
+            Invoke-OpenFirstUrl { $null | & codex login --device-auth }
+        }
+        if (& $l.Test) {
+            Say-Ok "$($l.Name) 로그인 완료"
+            if ($Key -eq 'github') { [void](& gh auth setup-git 2>&1); Set-GitIdentityFromGitHub }
+            Add-Result $label '설치됨' '로그인 완료'
+        } else { Say-Warn "$($l.Name) 로그인이 확인되지 않습니다."; Add-Result $label '실패' '로그인 확인 안 됨 — -Login 으로 다시' }
+    } catch { Say-Fail $_.Exception.Message; Add-Result $label '실패' $_.Exception.Message }
+}
+
+# ── 계정 바꾸기: 로그아웃 → 다시 로그인. 계정 이름은 화면에만 보이고 기록 파일에는 남기지 않는다 ──
+function Switch-LoginAccount([string]$Key, [string]$Old) {
+    $l = $Logins[$Key]
+    Say ''
+    Say "    [$($l.Name)] 계정 바꾸기" 'Cyan'
+    if (-not (& $l.Logout $Old)) {
+        Say-Fail "$($l.Name) 로그아웃이 안 됐습니다. 계정을 바꾸지 않았습니다."
+        Add-Result "로그인: $($l.Name)" '실패' '로그아웃 실패 — 계정 그대로'; return
+    }
+    Say-Ok '로그아웃했습니다. 이제 바꿀 계정으로 로그인하세요.'
+    Invoke-OneLogin $Key
+    if (-not (& $l.Test)) { return }
+    $now = Get-LoginAccount $Key
+    if ($now) { Write-Host "      지금 계정: $now" -ForegroundColor Gray }
+    if ($now -and $now -eq $Old) {
+        Say-Warn "아까와 같은 계정입니다. 브라우저에서 $($l.Site) 를 로그아웃한 뒤 다시 하세요."
+        $Results[$Results.Count - 1].결과 = '실패'; $Results[$Results.Count - 1].내용 = '같은 계정으로 다시 연결됨'
+        return
+    }
+    if ($Key -eq 'github') { Update-GitIdentity }
+}
+function Update-GitIdentity {
+    # 커밋에 남는 이름이 예전 계정 것일 수 있어 묻고 바꾼다
+    if (-not (Test-Cmd 'git')) { return }
+    $login = "$(& gh api user --jq .login 2>$null)".Trim(); $id = "$(& gh api user --jq .id 2>$null)".Trim()
+    if ($login -notmatch '^[\w\-]+$' -or $id -notmatch '^\d+$') { return }
+    $mail = "$id+$login@users.noreply.github.com"
+    $n = "$(git config --global --get user.name)"; $m = "$(git config --global --get user.email)"
+    if ($n -eq $login -and $m -eq $mail) { return }
+    Write-Host "      커밋에 남는 이름·이메일: $n <$m>" -ForegroundColor Gray
+    if (Ask-YesNo '이것도 새 GitHub 계정으로 바꿀까요? (본인 것이 맞으면 n)' $false) {
+        git config --global user.name $login; git config --global user.email $mail
+        Say-Ok 'git 이름·이메일을 새 계정으로 바꿨습니다.'
+    }
+}
+function Switch-TailscaleAccount([string]$Old) {
+    $label = '로그인: Tailscale'
+    Say ''
+    Say '    [Tailscale] 계정 바꾸기' 'Cyan'
+    if ($env:SSH_CONNECTION) {
+        Say-Warn '원격(SSH)으로 접속 중이라 하지 않습니다. 로그아웃하면 접속이 끊깁니다. 이 PC 앞에서 다시 실행하세요.'
+        Add-Result $label '건너뜀' '원격 접속 중'; return
+    }
+    Say-Warn '바꾸는 동안 이 PC 로의 원격 접속이 끊기고, 이 PC 의 100.x 주소가 바뀔 수 있습니다.'
+    if (-not (Ask-YesNo '계속할까요?' $false)) { Add-Result $label '건너뜀' '선택 안 함'; return }
+    $oldIp = Get-TailscaleIp; $exe = Get-TailscaleExe
+    if (-not (Test-QuietExit $exe @('logout'))) {
+        Say-Fail 'Tailscale 로그아웃이 안 됐습니다. 트레이(^)의 Tailscale 아이콘에서 직접 바꿔 주세요.'
+        Add-Result $label '실패' '로그아웃 실패 — 계정 그대로'; return
+    }
+    Say-Ok '로그아웃했습니다. 이제 바꿀 계정으로 로그인하세요.'
+    Invoke-OpenFirstUrl { & $exe login --timeout 10m }
+    $ip = Get-TailscaleIp
+    if (-not $ip) {
+        Say-Info '트레이(^)의 Tailscale 아이콘 → Log in 을 눌러 로그인하세요.'
+        Wait-Enter '로그인을 마쳤으면 Enter'
+        $ip = Get-TailscaleIp
+    }
+    if (-not $ip) { Say-Warn 'Tailscale 로그인이 확인되지 않습니다.'; Add-Result $label '실패' '트레이 아이콘 → Log in 으로 다시'; return }
+    $script:Answers.TailscaleIp = $ip
+    $now = Get-TailscaleAccount
+    if ($now) { Write-Host "      지금 계정: $now" -ForegroundColor Gray }
+    if ($now -and $now -eq $Old) {
+        Say-Warn '아까와 같은 계정입니다. 로그인 화면에서 다른 계정을 고르세요.'
+        Add-Result $label '실패' '같은 계정으로 다시 연결됨'
+    } else {
+        Say-Ok "Tailscale 로그인 완료 — 이 PC 주소: $ip"
+        Say-Info '예전 계정 주인은 Tailscale 관리 화면(login.tailscale.com)에서 이 PC 를 지우는 게 안전합니다.'
+        Add-Result $label '설치됨' "로그인 완료 · 주소 $ip"
+    }
+    if ($oldIp -and $oldIp -ne $ip) {
+        Update-ClaudeRuleIp $oldIp $ip
+        Say-Warn "주소가 $oldIp → $ip 로 바뀌었습니다. 다른 기기(조종 PC·휴대폰)에 적어 둔 주소도 바꾸세요."
+    }
+}
+function Update-ClaudeRuleIp([string]$OldIp, [string]$NewIp) {
+    # 설치기가 CLAUDE.md 에 넣은 개발 서버 주소만 새 주소로 바꾼다
+    $f = Join-Path $env:USERPROFILE '.claude\CLAUDE.md'
+    try {
+        if (-not (Test-Path $f)) { return }
+        $t = [IO.File]::ReadAllText($f)
+        $n = $t.Replace("http://${OldIp}:포트", "http://${NewIp}:포트")
+        if ($n -ceq $t) { return }
+        [IO.File]::WriteAllText($f, $n, (New-Object System.Text.UTF8Encoding $false))
+        Say-Ok "CLAUDE.md 의 개발 서버 주소도 $NewIp 로 바꿨습니다."
+    } catch { Say-Warn "CLAUDE.md 주소를 못 바꿨습니다: $($_.Exception.Message)" }
+}
+function Invoke-AccountSwitch([string[]]$Keys) {
+    # 이미 로그인된 계정을 보여 주고, 바꿀 것만 바꾼다. 바꾸기를 시도한 도구 이름을 $script:Switched 에 남긴다
+    $script:Switched = @()
+    $list = @()
+    foreach ($k in $Keys) { $list += @{ Key = $k; Name = $Logins[$k].Name; Site = $Logins[$k].Site; Account = (Get-LoginAccount $k) } }
+    if ((Get-TailscaleExe) -and (Get-TailscaleIp)) { $list += @{ Key = 'tailscale'; Name = 'Tailscale'; Site = 'login.tailscale.com'; Account = (Get-TailscaleAccount) } }
+    if (-not $list) { return }
+    Say-Info '이미 로그인된 계정:'
+    foreach ($x in $list) { Write-Host ("        {0,-16} {1}" -f $x.Name, $(if ($x.Account) { $x.Account } else { '(계정 이름은 확인 못 함)' })) }
+    if (-not (Ask-YesNo '다른 사람 계정이 있나요? 바꿀 게 있으면 y' $false)) { return }
+    $pick = @($list | Where-Object { Ask-YesNo "$($_.Name) 계정을 바꿀까요?" $false })
+    if (-not $pick) { return }
+    Say ''
+    Say-Warn '먼저 브라우저에서 아래 사이트를 로그아웃하세요. 안 하면 같은 계정으로 또 연결됩니다.'
+    foreach ($x in $pick) { Say-Info "· $($x.Site)" }
+    if (@($pick | Where-Object { $_.Key -in @('vercel', 'supabase', 'tailscale') })) { Say-Info '· 구글·GitHub 버튼으로 로그인한다면 그쪽 계정도 확인하세요.' }
+    Wait-Enter '로그아웃했으면 Enter'
+    foreach ($x in $pick) {
+        $script:Switched += $x.Key
+        if ($x.Key -eq 'tailscale') { Switch-TailscaleAccount $x.Account } else { Switch-LoginAccount $x.Key $x.Account }
+    }
+}
+
 function Invoke-AccountLogins {
     $ErrorActionPreference = 'Continue'   # 로그인 도구들이 안내를 오류 줄로 찍어도 멈추지 않게
     Say ''
     Say '  ── 계정 로그인 ──' 'Green'
-    Say-Info '깔린 도구 중 아직 로그인 안 된 것만 묻습니다. 나중에 하려면 -Login 옵션으로 다시 실행하세요.'
+    Say-Info '로그인 안 된 것은 로그인하고, 잘못 연결된 계정은 바꿀 수 있습니다. 나중에 하려면 -Login 옵션으로 다시 실행하세요.'
     Update-SessionPath
-    $any = $false
-    foreach ($k in $Logins.Keys) {
-        $l = $Logins[$k]
-        if (-not (Test-Cmd $l.Exe)) { continue }
-        $any = $true
-        $label = "로그인: $($l.Name)"
-        $ok = $false; try { $ok = [bool](& $l.Test) } catch { Write-Log "로그인 확인 실패: $($l.Name) — $($_.Exception.Message)" }
-        if ($ok) {
+    $installed = @($Logins.Keys | Where-Object { Test-Cmd $Logins[$_].Exe })
+    $in = @()
+    foreach ($k in $installed) {
+        try { if (& $Logins[$k].Test) { $in += $k } } catch { Write-Log "로그인 확인 실패: $($Logins[$k].Name) — $($_.Exception.Message)" }
+    }
+    Invoke-AccountSwitch $in
+    foreach ($k in $installed) {
+        if ($script:Switched -contains $k) { continue }
+        $l = $Logins[$k]; $label = "로그인: $($l.Name)"
+        if ($in -contains $k) {
             Say-Skip "$($l.Name) — 이미 로그인돼 있습니다."
             if ($k -eq 'github') { if (-not $DryRun) { [void](& gh auth setup-git 2>&1) } else { Say-Info '(할 일) gh auth setup-git — git 이 GitHub 로그인을 쓰게 연결' }; Set-GitIdentityFromGitHub }
             Add-Result $label '이미 있음' ''; continue
@@ -987,22 +1147,9 @@ function Invoke-AccountLogins {
         Say ''
         if (-not (Ask-YesNo "$($l.Name) 에 로그인할까요?" $true)) { Add-Result $label '건너뜀' '나중에 -Login'; continue }
         if ($DryRun) { Add-Result $label '미리보기' ''; continue }
-        Say-Info $l.Hint
-        try {
-            & $l.Run
-            Update-SessionPath
-            if ($k -eq 'codex' -and -not (& $l.Test)) {
-                Say-Warn '브라우저 로그인이 안 됐습니다. 코드 입력 방식으로 다시 합니다 (화면의 주소·코드를 브라우저에 입력).'
-                Invoke-OpenFirstUrl { $null | & codex login --device-auth }
-            }
-            if (& $l.Test) {
-                Say-Ok "$($l.Name) 로그인 완료"
-                if ($k -eq 'github') { [void](& gh auth setup-git 2>&1); Set-GitIdentityFromGitHub }
-                Add-Result $label '설치됨' '로그인 완료'
-            } else { Say-Warn "$($l.Name) 로그인이 확인되지 않습니다."; Add-Result $label '실패' '로그인 확인 안 됨 — -Login 으로 다시' }
-        } catch { Say-Fail $_.Exception.Message; Add-Result $label '실패' $_.Exception.Message }
+        Invoke-OneLogin $k
     }
-    if (-not $any) { Say-Skip '로그인할 도구가 없습니다.' }
+    if (-not $installed) { Say-Skip '로그인할 도구가 없습니다.' }
 }
 
 # ═══════════════════════════════════════════════════════════════
