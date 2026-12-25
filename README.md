@@ -31,7 +31,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -c "irm https://github.com/Hoya101
 | 2 | 작업 PC | 1번 + Herdr, 절전 끄기, OpenSSH 서버, 비밀번호 안내, Tailscale, 방화벽 규칙(선택), 키 등록 도우미 + Claude 전역 설정(선택) |
 | 3 | 조종 PC | Git, Node.js, VS Code, Claude Code, Tailscale, Herdr, OpenSSH 클라이언트(없을 때만), SSH 키, 공개 키 복사, 작업 PC에 키 등록(선택), 접속 테스트 |
 | 4 | 직접 고르기 | 항목마다 y/n |
-| 5 | 기본 + Herdr | 1번 + Herdr. Tailscale·SSH·방화벽·절전 설정 없음 (`실행_Herdr.bat` 더블클릭도 같음) |
+| 5 | 기본 + Herdr | 1번 + Herdr + Aside 브라우저(선택, 기본 예). Tailscale·SSH·방화벽·절전 설정 없음 (`실행_Herdr.bat` 더블클릭도 같음) |
 
 ## 옵션
 
@@ -48,7 +48,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -c "irm https://github.com/Hoya101
 1. **계정 로그인** — 깔린 도구 중 로그인 안 된 것만 묻는다 (Claude Code, GitHub, Vercel, Supabase, Codex). 각 도구의 공식 로그인 명령(브라우저 승인)을 쓰고, 설치기는 비밀번호·토큰을 보지 않는다. GitHub 로그인 뒤 git 이름·이메일이 비어 있으면 GitHub 계정 이름과 noreply 주소로 채운다.
    - **계정 바꾸기** — 이미 로그인된 계정을 보여 주고 다른 사람 계정이면 로그아웃 → 다시 로그인한다 (위 5개 + Tailscale, 기본값 아니오). Tailscale 주소가 바뀌면 CLAUDE.md 의 개발 서버 주소도 고친다. 계정 이름은 기록 파일에 남기지 않는다.
 2. **작동 확인** — 새 창과 같은 조건에서 도구마다 버전을 찍어 본다.
-3. **프로그램 열기** — Herdr·VS Code 를 열지 묻는다. 5번(기본 + Herdr)은 Herdr 만 열고, 계정 바꾸기에서 Tailscale 도 뺀다.
+3. **프로그램 열기** — Herdr·VS Code 를 열지 묻는다. 5번(기본 + Herdr)은 Herdr·Aside 만 열고, 계정 바꾸기에서 Tailscale 도 뺀다.
 
 ## 설치 방법 출처
 
@@ -58,6 +58,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -c "irm https://github.com/Hoya101
 | VS Code 한국어 팩 | `code --install-extension MS-CEINTL.vscode-language-pack-ko` |
 | Claude Code | 공식 `irm https://claude.ai/install.ps1 \| iex` |
 | Herdr | 공식 `irm https://releases.herdr.dev/app/install.ps1 \| iex` (herdr.dev/download) |
+| Aside 브라우저 (5번·직접 고르기) | winget 에 없어 공식 aside.com/download 의 설치 파일 → 서명(At Your Side Inc) 확인 후 실행. 윈도우 10 22H2 이상 |
 | Vercel CLI | `npm i -g vercel` |
 | Supabase CLI | GitHub `supabase/cli` 공식 배포 zip + `checksums.txt` 지문(SHA-256) 확인 → `%LOCALAPPDATA%\HoyaKit\bin` |
 
@@ -68,6 +69,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -c "irm https://github.com/Hoya101
 | 설치 도구 | Xcode 명령줄 도구 → Homebrew (공식 설치 스크립트) |
 | 프로그램 | `brew install git node gh python@3.12 supabase/tap/supabase`, `brew install --cask visual-studio-code tailscale-app codex` — 2026-12-20 formulae.brew.sh 확인 |
 | Claude Code / Herdr (Herdr 는 애플 실리콘 맥만) | 공식 `curl -fsSL https://claude.ai/install.sh \| bash` / `curl -fsSL https://releases.herdr.dev/app/install.sh \| sh` |
+| Aside 브라우저 | `brew install --cask aside` (macOS 15 이상) |
 | 절전 끄기 | `sudo pmset -c sleep 0` (전원 연결 시 잠자기만, 화면 끄기는 그대로) |
 | SSH 서버 | 「원격 로그인」 켜기. 명령이 막히면 설정 → 일반 → 공유 화면을 열어 안내 |
 | Node.js | LTS 가 아니라 Homebrew 의 최신판 (`brew install node`) |

@@ -22,7 +22,7 @@ HERDR_INSTALL_CMD='curl -fsSL --retry 3 https://releases.herdr.dev/app/install.s
 HERDR_CORE_CMD='curl -fsSL --retry 3 https://releases.herdr.dev/core/install.sh | HC_INSTALL_DIR="$HOME/.local/bin" sh'   # 본체(hc)만 — 앱 설치기가 본체 설치에 실패해도 그냥 끝나서 따로 채운다
 F_GIT='git'; F_NODE='node'; F_GH='gh'; F_PYTHON='python@3.12'
 F_SUPABASE='supabase/tap/supabase'                                                 # Supabase 공식 맥 설치 방법
-C_VSCODE='visual-studio-code'; C_TAILSCALE='tailscale-app'; C_CODEX='codex'
+C_VSCODE='visual-studio-code'; C_TAILSCALE='tailscale-app'; C_CODEX='codex'; C_ASIDE='aside'
 VSCODE_KO='MS-CEINTL.vscode-language-pack-ko'
 VSCODE_EXTS="$VSCODE_KO pkief.material-icon-theme openai.chatgpt anthropic.claude-code"   # 한국어·아이콘·Codex·Claude Code
 CLAUDE_NPM='@anthropic-ai/claude-code'; CODEX_NPM='@openai/codex'                        # 공식 설치가 실패할 때만 쓰는 대안
@@ -245,6 +245,7 @@ meta() {
     shortcuts) echo "cc·cx 바로가기 (묻지 않고 실행)^~/.zshrc 별칭: cc = claude --dangerously-skip-permissions, cx = codex --dangerously-bypass-approvals-and-sandbox (주의: 확인 없이 실행. 그 두 줄을 지우면 원래대로)^0^1^n^" ;;
     codex)     echo "Codex^brew install --cask $C_CODEX (OpenAI 공식) — 확인 없이 실행하는 설정은 하지 않음^0^1^n^" ;;
     herdr)     echo "Herdr^공식 설치 명령: $HERDR_INSTALL_CMD (관리자 필요 없음)^0^0^y^" ;;
+    aside)     echo "Aside 브라우저^brew install --cask $C_ASIDE — AI 가 든 브라우저 (macOS 15 이상)^0^1^y^" ;;
     sleep)     echo "잠자기 끄기 (전원 연결 시)^sudo pmset -c sleep 0 (화면 끄기는 그대로)^1^0^y^작업 PC 가 잠들면 에이전트가 멈춥니다. 전원 연결 상태의 잠자기를 끌까요?" ;;
     remote)    echo "원격 로그인(SSH) 켜기^sudo systemsetup -setremotelogin on — 안 되면 설정 화면을 열어 안내^1^0^y^다른 기기가 이 Mac 에 SSH 로 접속할 수 있게 원격 로그인을 켤까요?" ;;
     tailscale) echo "Tailscale^brew install --cask $C_TAILSCALE — 집·회사·휴대폰을 하나의 사설망으로 연결^0^0^y^" ;;
@@ -260,6 +261,7 @@ meta() {
 }
 field() { meta "$1" | cut -d'^' -f"$2"; }
 
+aside_app() { [ -d /Applications/Aside.app ] || [ -d "$HOME/Applications/Aside.app" ]; }
 herdr_app() { [ -d "$HOME/Applications/Herdr.app" ] || [ -d /Applications/Herdr.app ]; }
 
 # ═══ 이미 있는지 확인 — 있으면 0 ═══
@@ -283,6 +285,7 @@ check() {
     shortcuts) { grep -qs "^alias cc=" "$HOME/.zshrc" || ! have claude; } && { grep -qs "^alias cx=" "$HOME/.zshrc" || ! have codex; } ;;
     herdr)     herdr_app && { have hc || [ -x "$LOCAL_BIN/hc" ]; } ;;   # 앱과 본체(hc)가 둘 다 있어야 끝난 것
     herdrcore) have hc && hc server status --json </dev/null >/dev/null 2>&1 ;;
+    aside)     aside_app ;;
     remote)    have nc && nc -z -G 2 127.0.0.1 22 >/dev/null 2>&1 ;;
     tailscale) [ -d /Applications/Tailscale.app ] ;;
     sshkey)    [ -f "$HOME/.ssh/id_ed25519" ] && [ -f "$HOME/.ssh/id_ed25519.pub" ] ;;
@@ -394,6 +397,12 @@ run() {
       fi
       ok 'Herdr.app 설치 확인 (Launchpad·응용 프로그램에서 열 수 있어요)'
       if hc --help >/dev/null 2>&1; then ok 'hc --help 실행 확인'; else warn 'hc --help 가 아직 실행되지 않습니다. 새 터미널 창에서 다시 확인하세요.'; fi ;;
+    aside)
+      local osv; osv=$(sw_vers -productVersion 2>/dev/null | cut -d. -f1)
+      if [ "${osv:-0}" -lt 15 ]; then warn 'Aside 는 macOS 15 이상에서만 됩니다. macOS 업데이트 뒤 다시 실행하세요.'; return 11; fi
+      brew_cask "$C_ASIDE" || return 1
+      aside_app || { ERR='Aside.app 이 생기지 않았습니다.'; return 1; }
+      info '처음 열면 Aside 계정 로그인이 필요합니다 (무료 요금제 있음).' ;;
     sleep)
       sudo_tips
       sudo pmset -c sleep 0 || { ERR='pmset 이 실패했습니다.'; return 1; } ;;
@@ -894,18 +903,24 @@ LIST
   fi
 }
 open_apps() {
-  local names='' herdr='' code=''
+  local names='' herdr='' code='' aside=''
   [ -d "$HOME/Applications/Herdr.app" ] && herdr="$HOME/Applications/Herdr.app"
   [ -z "$herdr" ] && [ -d /Applications/Herdr.app ] && herdr=/Applications/Herdr.app
   [ "$ROLE" != Herdr ] && [ -d '/Applications/Visual Studio Code.app' ] && code='/Applications/Visual Studio Code.app'
   [ -n "$herdr" ] && names='Herdr'
   [ -n "$code" ] && names="${names:+$names · }VS Code"
+  if [ "$ROLE" = Herdr ]; then
+    [ -d "$HOME/Applications/Aside.app" ] && aside="$HOME/Applications/Aside.app"
+    [ -d /Applications/Aside.app ] && aside=/Applications/Aside.app
+  fi
+  [ -n "$aside" ] && names="${names:+$names · }Aside"
   [ -n "$names" ] || return 0
   say ''
   ask_yn "$names 을(를) 지금 열까요?" y || return 0
   [ "$DRYRUN" = 1 ] && return 0
   [ -n "$herdr" ] && { open "$herdr" && ok 'Herdr 를 열었습니다.' || warn 'Herdr 열기 실패'; }
   [ -n "$code" ] && { open "$code" && ok 'VS Code 를 열었습니다.' || warn 'VS Code 열기 실패'; }
+  [ -n "$aside" ] && { open "$aside" && ok 'Aside 를 열었습니다.' || warn 'Aside 열기 실패'; }
   return 0
 }
 show_results() {
@@ -924,10 +939,10 @@ show_results() {
 # ═══ 역할별 순서 ═══
 BASIC='clt brew git gitsetup node gh vscode python vercel supabase claude codex sbrule bypass shortcuts loginlink'
 STEPS_BASIC="$BASIC"
-STEPS_HERDR="$BASIC herdr herdrcore"
+STEPS_HERDR="$BASIC herdr herdrcore aside"
 STEPS_WORK="$BASIC herdr herdrcore sleep remote tailscale tslogin keyhelper"
 STEPS_CONTROL='clt brew git gitsetup node vscode claude sbrule bypass shortcuts loginlink tailscale tslogin herdr sshkey pubkey remotekey sshtest herdrmachine'
-ALL_KEYS="$BASIC herdr herdrcore sleep remote tailscale tslogin keyhelper sshkey pubkey remotekey sshtest herdrmachine"
+ALL_KEYS="$BASIC herdr herdrcore aside sleep remote tailscale tslogin keyhelper sshkey pubkey remotekey sshtest herdrmachine"
 
 # ═══ 시작 ═══
 clear 2>/dev/null
@@ -959,14 +974,14 @@ if [ -z "$ROLE" ]; then
   say '    2. 작업 PC  — 항상 켜 두고 에이전트가 실제로 도는 Mac (맥미니 등)'
   say '    3. 조종 PC  — 원격으로 지시만 하는 Mac (노트북 등)'
   say '    4. 직접 고르기'
-  say '    5. 기본 + Herdr — 1번에 Herdr 만 더함 (Tailscale·SSH 같은 원격 설정 없음)'
+  say '    5. 기본 + Herdr — 1번에 Herdr 와 Aside 브라우저를 더함 (Tailscale·SSH 같은 원격 설정 없음)'
   while true; do printf '  번호: '; n=$(read_tty) || exit 1; case "$n" in 1) ROLE='기본'; break ;; 2) ROLE='작업PC'; break ;; 3) ROLE='조종PC'; break ;; 4) ROLE='직접'; break ;; 5) ROLE='Herdr'; break ;; esac; done
 fi
 log "역할: $ROLE"
 
 case "$ROLE" in
   기본)   TITLE='기본 개발 도구만'; LIST="$STEPS_BASIC" ;;
-  Herdr)  TITLE='기본 + Herdr (이 Mac 에서만, 원격 없음)'; LIST="$STEPS_HERDR" ;;
+  Herdr)  TITLE='기본 + Herdr + Aside 브라우저 (이 Mac 에서만, 원격 없음)'; LIST="$STEPS_HERDR" ;;
   작업PC) TITLE='작업 PC (항상 켜 두고 에이전트가 실제로 도는 Mac)'; LIST="$STEPS_WORK"; CLAUDE_SETTINGS=1 ;;
   조종PC) TITLE='조종 PC (원격으로 지시만 하는 Mac)'; LIST="$STEPS_CONTROL" ;;
   직접)   TITLE='직접 고르기'; LIST=''; CLAUDE_SETTINGS=1

@@ -44,6 +44,9 @@ $MinWinBuild       = 17763                         # 윈도우 10 1809 이상
 $ClaudeInstallCmd  = 'irm https://claude.ai/install.ps1 | iex'                    # Claude Code 공식 설치 명령
 $HerdrInstallCmd   = 'irm https://releases.herdr.dev/app/install.ps1 | iex'       # herdr.dev/download 에서 확인
 $HerdrCoreCmd      = 'irm https://releases.herdr.dev/core/install.ps1 | iex'      # Herdr 본체(hc)만 — 앱 설치기가 본체 설치에 실패해도 그냥 끝나서 따로 채운다
+$AsidePage         = 'https://aside.com/download?os=win'                         # Aside 브라우저 공식 내려받기 화면 (winget 에 없음)
+$AsideSigner       = 'AT YOUR SIDE INC'                                          # 설치 파일 서명 회사
+$AsideMinBuild     = 19045                         # Aside 는 윈도우 10 22H2 이상
 $SupabaseRepo      = 'supabase/cli'                                               # GitHub 공식 배포 파일 + checksums.txt
 $FirewallRuleName  = 'Tailscale dev servers'
 $TailscaleRange    = '100.64.0.0/10'
@@ -829,6 +832,57 @@ function Invoke-Hc([string[]]$HcArgs) {
     return @{ Code = $LASTEXITCODE; Out = $o.Trim() }
 }
 
+function Get-AsidePath {
+    foreach ($d in @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:LOCALAPPDATA)) {
+        if (-not $d) { continue }
+        $p = Join-Path $d 'Aside\Application\Aside.exe'
+        if (Test-Path $p) { return $p }
+    }
+}
+function Get-AsideUrl([string]$Html, [string]$Arch) {
+    # 공식 화면에 적힌 공식 배포 주소만 받아들인다
+    $m = [regex]::Match($Html, "https://releases\.aside\.com/dev-updater/windows/[\d.]+/AsideInstaller-[\d.]+-win-$Arch\.exe")
+    if ($m.Success) { return $m.Value }
+}
+Add-Step @{ Key = 'aside'; Name = 'Aside 브라우저'; Optional = $true; Default = $true
+    Desc = 'AI 가 든 브라우저. aside.com 공식 설치 파일을 받아 서명을 확인하고 설치 (관리자 확인 창이 뜨면 [예])'
+    Check = { [bool](Get-AsidePath) }
+    Run = {
+        if ([Environment]::OSVersion.Version.Build -lt $AsideMinBuild) { Say-Warn 'Aside 는 윈도우 10 22H2 이상에서만 됩니다. 윈도우 업데이트 뒤 다시 실행하세요.'; return 'SKIP' }
+        $arch = if ("$env:PROCESSOR_ARCHITECTURE $env:PROCESSOR_ARCHITEW6432" -match 'ARM64') { 'arm64' } else { 'x64' }
+        $url = $null
+        try { $url = Get-AsideUrl (Invoke-WebRequest -Uri $AsidePage -UseBasicParsing).Content $arch } catch { Write-Log "Aside 화면 읽기 실패: $($_.Exception.Message)" }
+        if (-not $url) {
+            Say-Warn '설치 파일 주소를 찾지 못했습니다. 브라우저에 공식 화면을 열 테니 직접 받아 설치하세요.'
+            Say-Info $AsidePage
+            try { Start-Process $AsidePage } catch {}
+            return 'GUIDE'
+        }
+        $dir = Join-Path ([IO.Path]::GetTempPath()) ('hoyakit-aside-' + [Guid]::NewGuid().ToString('N'))
+        [void](New-Item -ItemType Directory -Force $dir)
+        try {
+            $exe = Join-Path $dir 'AsideInstaller.exe'
+            Say-Info "내려받는 중: $url"
+            Invoke-Download $url $exe
+            $sig = Get-AuthenticodeSignature -LiteralPath $exe
+            if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch "(^|, )O=$AsideSigner(,|$)") { throw "Aside 설치 파일의 서명이 맞지 않아 실행하지 않았습니다. ($($sig.Status))" }
+            Say-Ok '설치 파일 서명 확인'
+            Say-Info '설치 창이 따로 뜹니다. 관리자 확인 창은 [예] 를 누르세요. 몇 분 걸릴 수 있어요.'
+            $p = Start-Process -FilePath $exe -PassThru
+            $until = (Get-Date).AddMinutes(10); $ended = $null
+            while (-not (Get-AsidePath) -and (Get-Date) -lt $until) {
+                if ($p.HasExited) {
+                    # 설치 파일이 일을 다른 프로그램에 넘기고 먼저 끝날 수 있어 1분 더 기다린다
+                    if (-not $ended) { $ended = Get-Date } elseif (((Get-Date) - $ended).TotalSeconds -gt 60) { break }
+                }
+                Start-Sleep -Seconds 2
+            }
+            if (-not (Get-AsidePath)) { throw 'Aside 가 설치되지 않았습니다. 설치 창을 닫았거나 인터넷이 끊겼다면 다시 실행하세요.' }
+        } finally { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
+        Say-Info '처음 열면 Aside 계정 로그인이 필요합니다 (무료 요금제 있음).'
+        'OK'
+    } }
+
 Add-Step @{ Key = 'herdrcore'; Name = 'Herdr 서버 켜기'; Desc = 'hc server status → 꺼져 있으면 hc server start (에이전트가 실제로 도는 Herdr 본체)'
     Check = { (Invoke-Hc @('server', 'status', '--json')).Code -eq 0 }
     Run = {
@@ -1272,6 +1326,8 @@ function Open-Apps {
     $code = Join-Path $env:LOCALAPPDATA 'Programs\Microsoft VS Code\Code.exe'
     if (-not (Test-Path $code)) { $code = Join-Path $env:ProgramFiles 'Microsoft VS Code\Code.exe' }
     if ((Test-Path $code) -and $RoleKey -ne 'Herdr') { $apps += @{ Name = 'VS Code'; Path = $code } }
+    $aside = Get-AsidePath
+    if ($aside -and $RoleKey -eq 'Herdr') { $apps += @{ Name = 'Aside'; Path = $aside } }
     if (-not $apps) { return }
     Say ''
     if (-not (Ask-YesNo "$(($apps | ForEach-Object { $_.Name }) -join ' · ') 을(를) 지금 열까요?" $true)) { return }
@@ -1291,7 +1347,7 @@ $Roles = [ordered]@{
                   Steps = $BasicKeys + @('herdr', 'herdrcore', 'sleep', 'sshd', 'password', 'tailscale', 'tslogin', 'firewall', 'keyhelper') }
     '조종PC' = @{ Title = '조종 PC (원격으로 지시만 하는 PC)'; ClaudeSettings = $false
                   Steps = @('git', 'gitsetup', 'node', 'npmpath', 'vscode', 'claude', 'sbrule', 'bypass', 'shortcuts', 'loginlink', 'tailscale', 'tslogin', 'herdr', 'sshclient', 'sshkey', 'pubkey', 'remotekey', 'sshtest', 'herdrmachine') }
-    'Herdr'  = @{ Title = '기본 + Herdr (이 PC 에서만, 원격 없음)'; Steps = $BasicKeys + @('herdr', 'herdrcore'); ClaudeSettings = $false }
+    'Herdr'  = @{ Title = '기본 + Herdr + Aside 브라우저 (이 PC 에서만, 원격 없음)'; Steps = $BasicKeys + @('herdr', 'herdrcore', 'aside'); ClaudeSettings = $false }
 }
 
 # ═══════════════════════════════════════════════════════════════
@@ -1344,7 +1400,7 @@ if (-not $RoleKey) {
     Say '    2. 작업 PC  — 집 PC 처럼 항상 켜 두고 에이전트가 실제로 도는 PC'
     Say '    3. 조종 PC  — 회사 PC·노트북처럼 원격으로 지시만 하는 PC'
     Say '    4. 직접 고르기'
-    Say '    5. 기본 + Herdr — 1번에 Herdr 만 더함 (Tailscale·SSH 같은 원격 설정 없음)'
+    Say '    5. 기본 + Herdr — 1번에 Herdr 와 Aside 브라우저를 더함 (Tailscale·SSH 같은 원격 설정 없음)'
     do { $n = (Read-Host '  번호').Trim() } while ($n -notmatch '^[1-5]$')
     $RoleKey = @{ '1' = '기본'; '2' = '작업PC'; '3' = '조종PC'; '4' = '직접'; '5' = 'Herdr' }[$n]
 }
