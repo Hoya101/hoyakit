@@ -82,6 +82,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -c "irm https://github.com/Hoya101
 
 - 기록: `%LOCALAPPDATA%\HoyaKit\logs\설치_날짜시간.log`
 - 작업 PC: `%LOCALAPPDATA%\HoyaKit\키등록.ps1` + 바탕화면 `SSH 키 등록` 바로가기
+- Supabase 규칙(선택, 기본값 예): `~/.claude/CLAUDE.md` 끝에 「새 프로젝트는 서울, 표·저장 폴더 이름 앞에 프로젝트 이름」을 추가. 모든 역할에서 묻고, 이미 있으면 건너뜀
 - 방화벽 규칙: Tailscale 주소(`100.64.0.0/10`)에서 개발 서버 포트(TCP 3000-3010, 4173, 4200, 5000-5010, 5173-5183, 8000-8010, 8080-8090)만 허용. 예전 판이 만든 「모든 포트」 규칙은 다시 실행하면 이걸로 바뀜
 - 관리자 권한은 OpenSSH 서버·클라이언트, 방화벽 규칙, 키 등록 단계에서만 따로 요청
 

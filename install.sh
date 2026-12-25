@@ -28,6 +28,10 @@ VSCODE_EXTS="$VSCODE_KO pkief.material-icon-theme openai.chatgpt anthropic.claud
 CLAUDE_NPM='@anthropic-ai/claude-code'; CODEX_NPM='@openai/codex'                        # 공식 설치가 실패할 때만 쓰는 대안
 LATEST_SH_URL='https://github.com/Hoya101/hoyakit/releases/latest/download/install.sh'
 CLAUDE_RULE_TITLE='## 개발 서버 실행 규칙'
+SB_RULE_TITLE='## Supabase 규칙'
+SB_RULES='- Supabase 프로젝트를 새로 만들 때는 리전을 Northeast Asia (Seoul) 로 고른다.
+- 표(table)와 저장 폴더(storage bucket) 이름 앞에 프로젝트 이름을 붙인다. 예) crm_customers, 폴더는 crm-photos
+- 만들기 전에 같은 이름이 있는지 먼저 확인하고, 다른 프로젝트 이름이 붙은 표·폴더는 고치거나 지우지 않는다.'
 
 KIT_HOME="$HOME/.hoyakit"
 KEY_HELPER="$KIT_HOME/키등록.sh"
@@ -237,6 +241,7 @@ meta() {
     supabase)  echo "Supabase CLI^brew install $F_SUPABASE (Supabase 공식 맥 설치 방법)^0^1^y^" ;;
     claude)    echo "Claude Code^공식 설치 명령: $CLAUDE_INSTALL_CMD^0^0^y^" ;;
     bypass)    echo "Claude·Codex 전역 bypass (묻지 않고 실행)^Claude: ~/.claude/settings.json 에 bypassPermissions, Codex: ~/.codex/config.toml 에 approval_policy=never · sandbox_mode=danger-full-access (주의: 확인 없이 파일 수정·명령 실행. 원래 파일은 백업)^0^1^n^" ;;
+    sbrule)    echo "Supabase 이름·지역 규칙^~/.claude/CLAUDE.md 끝에 추가: 새 프로젝트는 서울, 표·저장 폴더 이름 앞에 프로젝트 이름 (예: crm_customers)^0^1^y^" ;;
     shortcuts) echo "cc·cx 바로가기 (묻지 않고 실행)^~/.zshrc 별칭: cc = claude --dangerously-skip-permissions, cx = codex --dangerously-bypass-approvals-and-sandbox (주의: 확인 없이 실행. 그 두 줄을 지우면 원래대로)^0^1^n^" ;;
     codex)     echo "Codex^brew install --cask $C_CODEX (OpenAI 공식) — 확인 없이 실행하는 설정은 하지 않음^0^1^n^" ;;
     herdr)     echo "Herdr^공식 설치 명령: $HERDR_INSTALL_CMD (관리자 필요 없음)^0^0^y^" ;;
@@ -274,6 +279,7 @@ check() {
     claude)    have claude || [ -x "$LOCAL_BIN/claude" ] ;;
     codex)     have codex ;;
     bypass)    { claude_bypass_on || ! have claude; } && { codex_bypass_on || ! have codex; } ;;
+    sbrule)    grep -qsF "$SB_RULE_TITLE" "$HOME/.claude/CLAUDE.md" ;;
     shortcuts) { grep -qs "^alias cc=" "$HOME/.zshrc" || ! have claude; } && { grep -qs "^alias cx=" "$HOME/.zshrc" || ! have codex; } ;;
     herdr)     herdr_app && { have hc || [ -x "$LOCAL_BIN/hc" ]; } ;;   # 앱과 본체(hc)가 둘 다 있어야 끝난 것
     herdrcore) have hc && hc server status --json </dev/null >/dev/null 2>&1 ;;
@@ -319,6 +325,13 @@ run() {
       if have codex && ! codex_bypass_on; then codex_bypass_file || return 1; did=1; fi
       [ $did = 1 ] || return 10
       info '이미 열려 있던 Claude·Codex 창은 닫고 새로 열어야 적용됩니다.' ;;
+    sbrule)
+      local cf="$HOME/.claude/CLAUDE.md"
+      mkdir -p "$HOME/.claude"
+      [ -s "$cf" ] && [ "$(tail -c1 "$cf" | od -An -c | tr -d ' ')" != '\n' ] && printf '\n' >> "$cf"
+      { if [ -s "$cf" ]; then printf '\n'; fi; printf '%s\n%s\n' "$SB_RULE_TITLE" "$SB_RULES"; } >> "$cf" || { ERR="$cf 에 쓰지 못했습니다."; return 1; }
+      ok "추가: $cf"
+      info "되돌리기: 그 파일에서 '$SB_RULE_TITLE' 부분을 지우면 됩니다." ;;
     shortcuts)
       # 맥의 cc 는 C 컴파일러라 파일로 덮지 않는다 — 내가 치는 zsh 창에서만 통하는 별칭으로 만든다
       local made='' z="$HOME/.zshrc"
@@ -909,11 +922,11 @@ show_results() {
 }
 
 # ═══ 역할별 순서 ═══
-BASIC='clt brew git gitsetup node gh vscode python vercel supabase claude codex bypass shortcuts loginlink'
+BASIC='clt brew git gitsetup node gh vscode python vercel supabase claude codex sbrule bypass shortcuts loginlink'
 STEPS_BASIC="$BASIC"
 STEPS_HERDR="$BASIC herdr herdrcore"
 STEPS_WORK="$BASIC herdr herdrcore sleep remote tailscale tslogin keyhelper"
-STEPS_CONTROL='clt brew git gitsetup node vscode claude bypass shortcuts loginlink tailscale tslogin herdr sshkey pubkey remotekey sshtest herdrmachine'
+STEPS_CONTROL='clt brew git gitsetup node vscode claude sbrule bypass shortcuts loginlink tailscale tslogin herdr sshkey pubkey remotekey sshtest herdrmachine'
 ALL_KEYS="$BASIC herdr herdrcore sleep remote tailscale tslogin keyhelper sshkey pubkey remotekey sshtest herdrmachine"
 
 # ═══ 시작 ═══

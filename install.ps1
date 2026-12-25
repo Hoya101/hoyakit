@@ -49,6 +49,12 @@ $FirewallRuleName  = 'Tailscale dev servers'
 $TailscaleRange    = '100.64.0.0/10'
 $DevPorts          = @('3000-3010', '4173', '4200', '5000-5010', '5173-5183', '8000-8010', '8080-8090')   # Next·Vite·Angular·Python 등 개발 서버가 쓰는 포트만
 $ClaudeRuleTitle   = '## 개발 서버 실행 규칙'
+$SupabaseRuleTitle = '## Supabase 규칙'
+$SupabaseRules     = @(
+    '- Supabase 프로젝트를 새로 만들 때는 리전을 Northeast Asia (Seoul) 로 고른다.'
+    '- 표(table)와 저장 폴더(storage bucket) 이름 앞에 프로젝트 이름을 붙인다. 예) crm_customers, 폴더는 crm-photos'
+    '- 만들기 전에 같은 이름이 있는지 먼저 확인하고, 다른 프로젝트 이름이 붙은 표·폴더는 고치거나 지우지 않는다.'
+)
 
 $KitHome  = Join-Path $env:LOCALAPPDATA 'HoyaKit'
 $KitBin   = Join-Path $KitHome 'bin'
@@ -528,6 +534,21 @@ Add-Step @{ Key = 'bypass'; Name = 'Claude·Codex 전역 bypass (묻지 않고 �
         if ((Test-Cmd 'codex') -and -not (Test-CodexBypassOn)) { Set-CodexBypassFile; $did = $true }
         if (-not $did) { return 'ALREADY' }
         Say-Info '이미 열려 있던 Claude·Codex 창은 닫고 새로 열어야 적용됩니다.'
+        'OK'
+    } }
+
+Add-Step @{ Key = 'sbrule'; Name = 'Supabase 이름·지역 규칙'; Optional = $true; Default = $true
+    Desc = '~\.claude\CLAUDE.md 끝에 추가: 새 프로젝트는 서울, 표·저장 폴더 이름 앞에 프로젝트 이름 (예: crm_customers)'
+    Check = { $f = Join-Path $env:USERPROFILE '.claude\CLAUDE.md'; (Test-Path $f) -and [IO.File]::ReadAllText($f).Contains($SupabaseRuleTitle) }
+    Run = {
+        $f = Join-Path $env:USERPROFILE '.claude\CLAUDE.md'
+        $old = ''
+        if (Test-Path $f) { $old = [IO.File]::ReadAllText($f) } else { New-Item -ItemType Directory -Force (Split-Path $f) | Out-Null }
+        $block = (@($SupabaseRuleTitle) + $SupabaseRules + '') -join "`r`n"
+        if ($old) { $block = $(if ($old.EndsWith("`n")) { "`r`n" } else { "`r`n`r`n" }) + $block }
+        [IO.File]::AppendAllText($f, $block, (New-Object System.Text.UTF8Encoding $false))
+        Say-Ok "추가: $f"
+        Say-Info "되돌리기: 그 파일에서 '$SupabaseRuleTitle' 부분을 지우면 됩니다."
         'OK'
     } }
 
@@ -1263,13 +1284,13 @@ function Open-Apps {
 # ═══════════════════════════════════════════════════════════════
 #  역할별 순서
 # ═══════════════════════════════════════════════════════════════
-$BasicKeys = @('git', 'gitsetup', 'node', 'npmpath', 'gh', 'vscode', 'python', 'vercel', 'supabase', 'claude', 'codex', 'bypass', 'shortcuts', 'loginlink')
+$BasicKeys = @('git', 'gitsetup', 'node', 'npmpath', 'gh', 'vscode', 'python', 'vercel', 'supabase', 'claude', 'codex', 'sbrule', 'bypass', 'shortcuts', 'loginlink')
 $Roles = [ordered]@{
     '기본'   = @{ Title = '기본 개발 도구만'; Steps = $BasicKeys; ClaudeSettings = $false }
     '작업PC' = @{ Title = '작업 PC (항상 켜 두고 에이전트가 실제로 도는 PC)'; ClaudeSettings = $true
                   Steps = $BasicKeys + @('herdr', 'herdrcore', 'sleep', 'sshd', 'password', 'tailscale', 'tslogin', 'firewall', 'keyhelper') }
     '조종PC' = @{ Title = '조종 PC (원격으로 지시만 하는 PC)'; ClaudeSettings = $false
-                  Steps = @('git', 'gitsetup', 'node', 'npmpath', 'vscode', 'claude', 'bypass', 'shortcuts', 'loginlink', 'tailscale', 'tslogin', 'herdr', 'sshclient', 'sshkey', 'pubkey', 'remotekey', 'sshtest', 'herdrmachine') }
+                  Steps = @('git', 'gitsetup', 'node', 'npmpath', 'vscode', 'claude', 'sbrule', 'bypass', 'shortcuts', 'loginlink', 'tailscale', 'tslogin', 'herdr', 'sshclient', 'sshkey', 'pubkey', 'remotekey', 'sshtest', 'herdrmachine') }
     'Herdr'  = @{ Title = '기본 + Herdr (이 PC 에서만, 원격 없음)'; Steps = $BasicKeys + @('herdr', 'herdrcore'); ClaudeSettings = $false }
 }
 
