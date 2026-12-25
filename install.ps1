@@ -3,9 +3,9 @@
 
   실행
     내 PC      : 실행.bat 더블클릭
-    다른 PC    : powershell -NoProfile -ExecutionPolicy Bypass -c "irm (주소)/install.ps1 -OutFile $env:TEMP\hoyakit.ps1; & $env:TEMP\hoyakit.ps1"
+    다른 PC    : powershell -NoProfile -ExecutionPolicy Bypass -c "irm (주소)/install.ps1 -OutFile ([IO.Path]::GetTempPath()+'hoyakit.ps1'); & ([IO.Path]::GetTempPath()+'hoyakit.ps1')"
   옵션
-    -Role 작업PC | 조종PC | 기본   메뉴 없이 바로 그 역할로 실행
+    -Role 작업PC | 조종PC | 기본 | Herdr   메뉴 없이 바로 그 역할로 실행 (Herdr = 기본 + Herdr, 원격 없음)
     -DryRun                       아무것도 설치·변경하지 않고 할 일만 보여 줌
     -Login                        설치는 건너뛰고 계정 로그인·계정 바꾸기 → 작동 확인 → 프로그램 열기만 함
     -ExportKeyHelper 경로          키등록.ps1 을 그 경로로 저장만 하고 끝냄(개발용)
@@ -16,7 +16,7 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('', '작업PC', '조종PC', '기본')]
+    [ValidateSet('', '작업PC', '조종PC', '기본', 'Herdr')]
     [string]$Role = '',
     [switch]$DryRun,
     [switch]$Login,
@@ -43,9 +43,11 @@ $LatestPs1Url      = 'https://github.com/Hoya101/hoyakit/releases/latest/downloa
 $MinWinBuild       = 17763                         # 윈도우 10 1809 이상
 $ClaudeInstallCmd  = 'irm https://claude.ai/install.ps1 | iex'                    # Claude Code 공식 설치 명령
 $HerdrInstallCmd   = 'irm https://releases.herdr.dev/app/install.ps1 | iex'       # herdr.dev/download 에서 확인
+$HerdrCoreCmd      = 'irm https://releases.herdr.dev/core/install.ps1 | iex'      # Herdr 본체(hc)만 — 앱 설치기가 본체 설치에 실패해도 그냥 끝나서 따로 채운다
 $SupabaseRepo      = 'supabase/cli'                                               # GitHub 공식 배포 파일 + checksums.txt
 $FirewallRuleName  = 'Tailscale dev servers'
 $TailscaleRange    = '100.64.0.0/10'
+$DevPorts          = @('3000-3010', '4173', '4200', '5000-5010', '5173-5183', '8000-8010', '8080-8090')   # Next·Vite·Angular·Python 등 개발 서버가 쓰는 포트만
 $ClaudeRuleTitle   = '## 개발 서버 실행 규칙'
 
 $KitHome  = Join-Path $env:LOCALAPPDATA 'HoyaKit'
@@ -61,55 +63,62 @@ try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::S
 #  키 등록 핵심 — 키등록.ps1 과 조종 PC 의 원격 등록이 같이 쓴다
 # ═══════════════════════════════════════════════════════════════
 $RegisterCore = @'
-function Add-HoyaKey([string]$Key) {
+function Add-HoyaKey([string]$Key, [string]$UserDir = $env:USERPROFILE, [string]$Kind = '') {
+    $ErrorActionPreference = 'Stop'
     $Key = ($Key -replace '\s+', ' ').Trim().Trim('"').Trim("'")
     if ($Key -notmatch '^(ssh-ed25519|ssh-rsa) [A-Za-z0-9+/=]+( .*)?$') { return 'BADKEY' }
-    $out = @()
-    $targets = @(
-        @{ Path = (Join-Path $env:ProgramData 'ssh\administrators_authorized_keys'); Admin = $true },
-        @{ Path = (Join-Path $env:USERPROFILE '.ssh\authorized_keys'); Admin = $false }
-    )
+    if (-not $Kind) { $Kind = if ((& "$env:SystemRoot\System32\whoami.exe" /groups /fo csv /nh) -match 'S-1-5-32-544') { 'admin' } else { 'user' } }
+    $paths = @(Join-Path $UserDir '.ssh\authorized_keys')
+    if ($Kind -eq 'admin') { $paths = @(Join-Path $env:ProgramData 'ssh\administrators_authorized_keys') + $paths }
+    $out = @(); $good = @()
     $body = ($Key -split ' ')[1]
-    foreach ($t in $targets) {
+    foreach ($p in $paths) {
         try {
-            $dir = Split-Path $t.Path
-            if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Force $dir | Out-Null }
-            $lines = @()
-            if (Test-Path $t.Path) { $lines = @(Get-Content -LiteralPath $t.Path -ErrorAction SilentlyContinue) }
-            if ($lines | Where-Object { $_ -like "*$body*" }) { $out += "SKIP|$($t.Path)" }
+            $dir = Split-Path $p
+            if (-not (Test-Path -LiteralPath $dir)) { [void][IO.Directory]::CreateDirectory($dir) }
+            $raw = ''
+            if (Test-Path -LiteralPath $p) { $raw = [IO.File]::ReadAllText($p) }
+            if ($raw.Contains($body)) { $out += "SKIP|$p" }
             else {
-                $enc = New-Object System.Text.UTF8Encoding $false
-                $prefix = ''
-                if ((Test-Path $t.Path) -and (Get-Item $t.Path).Length -gt 0) {
-                    $raw = [IO.File]::ReadAllText($t.Path)
-                    if (-not $raw.EndsWith("`n")) { $prefix = "`r`n" }
+                $pre = if ($raw -and -not $raw.EndsWith("`n")) { "`r`n" } else { '' }
+                [IO.File]::AppendAllText($p, $pre + $Key + "`r`n")
+                $out += "ADD|$p"
+            }
+            if ($p -like '*administrators_authorized_keys') {
+                $fs = New-Object Security.AccessControl.FileSecurity
+                $fs.SetAccessRuleProtection($true, $false)
+                foreach ($id in 'S-1-5-18', 'S-1-5-32-544') {
+                    $sid = New-Object Security.Principal.SecurityIdentifier $id
+                    $fs.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', 'Allow')))
                 }
-                [IO.File]::AppendAllText($t.Path, $prefix + $Key + "`r`n", $enc)
-                $out += "ADD|$($t.Path)"
+                $fs.SetOwner($sid)
+                [IO.File]::SetAccessControl($p, $fs)
+                $out += "ACL|$p"
             }
-            if ($t.Admin) {
-                & icacls.exe $t.Path /inheritance:r /grant 'Administrators:F' /grant 'SYSTEM:F' | Out-Null
-                if ($LASTEXITCODE -ne 0) { $out += "ACLFAIL|$($t.Path)" } else { $out += "ACL|$($t.Path)" }
-            }
-        } catch { $out += "FAIL|$($t.Path)|$($_.Exception.Message)" }
+            $good += $p
+        } catch { $out += "FAIL|$p|" + ($_.Exception.Message -replace '[;|\s]+', ' ') }
     }
-    return ($out -join ';')
+    $res = if ($good -contains $paths[0]) { 'OK' } else { 'FAIL' }
+    return ((@("RESULT|$res") + $out) -join ';')
 }
 '@
 
 $KeyHelperMain = @'
 # ─────────────────────────────────────────────────────────────
 #  키등록.ps1 — 작업 PC 에 다른 기기(휴대폰 Herdr 앱, 조종 PC)의 공개 키를 등록한다
-#  관리자 권한이 필요하다. 아니면 스스로 관리자 권한으로 다시 실행을 요청한다.
+#  관리자 계정이면 관리자 권한이 필요하다(스스로 다시 실행을 요청). 일반 계정은 자기 폴더에만 넣어서 필요 없다.
 #  만든 곳: 호야 설치기(install.ps1)
 # ─────────────────────────────────────────────────────────────
 $ErrorActionPreference = 'Stop'
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-if (-not $isAdmin) {
+# 관리자 확인 창에서 다른 계정으로 승인해도, 처음 실행한 사람에게 등록되도록 그 사람의 폴더·종류를 넘겨받는다
+$userDir = if ($args.Count -ge 1) { "$($args[0])" } else { $env:USERPROFILE }
+$kind = if ($args.Count -ge 2) { "$($args[1])" } elseif ((& "$env:SystemRoot\System32\whoami.exe" /groups /fo csv /nh) -match 'S-1-5-32-544') { 'admin' } else { 'user' }
+if ($kind -eq 'admin' -and -not $isAdmin) {
     Write-Host ''
     Write-Host '  관리자 권한이 필요합니다. 곧 뜨는 확인 창에서 [예] 를 눌러 주세요.' -ForegroundColor Yellow
     try {
-        Start-Process powershell.exe -Verb RunAs -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "' + $PSCommandPath + '"')
+        Start-Process powershell.exe -Verb RunAs -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "' + $PSCommandPath + '" "' + $userDir + '" ' + $kind)
     } catch {
         Write-Host "  관리자 확인이 취소됐습니다: $($_.Exception.Message)" -ForegroundColor Red
         Read-Host '  Enter 를 누르면 끝납니다' | Out-Null
@@ -122,11 +131,12 @@ Write-Host '  ═══ SSH 공개 키 등록 ═══' -ForegroundColor Green
 Write-Host '  휴대폰 Herdr 앱이나 조종 PC 에서 보여 준 공개 키 한 줄을 붙여 넣으세요.'
 Write-Host '  (ssh-ed25519 또는 ssh-rsa 로 시작합니다. 따옴표는 붙이지 않아도 됩니다.)'
 Write-Host '  붙여 넣기: 마우스 오른쪽 클릭 또는 Ctrl+V'
+Write-Host "  등록할 계정: $(Split-Path $userDir -Leaf)"
 Write-Host ''
 while ($true) {
     $k = Read-Host '  공개 키'
     if (-not $k) { Write-Host '  아무것도 입력하지 않아 끝냅니다.'; break }
-    $r = Add-HoyaKey $k
+    $r = Add-HoyaKey $k $userDir $kind
     if ($r -eq 'BADKEY') {
         Write-Host '  공개 키 모양이 아닙니다. ssh-ed25519 또는 ssh-rsa 로 시작하는 한 줄 전체를 넣어 주세요.' -ForegroundColor Red
         continue
@@ -137,12 +147,12 @@ while ($true) {
             'ADD'     { Write-Host "  [등록] $($f[1])" -ForegroundColor Green }
             'SKIP'    { Write-Host "  [이미 있음] $($f[1])" -ForegroundColor DarkGray }
             'ACL'     { Write-Host "  [권한 정리] $($f[1])" -ForegroundColor Green }
-            'ACLFAIL' { Write-Host "  [권한 정리 실패] $($f[1])" -ForegroundColor Red }
             'FAIL'    { Write-Host "  [실패] $($f[1]) — $($f[2])" -ForegroundColor Red }
         }
     }
     Write-Host ''
-    Write-Host '  끝났습니다. 휴대폰이나 다른 PC 에서 다시 Connect 해 보세요.' -ForegroundColor Green
+    if ($r -like 'RESULT|OK*') { Write-Host '  끝났습니다. 휴대폰이나 다른 PC 에서 다시 Connect 해 보세요.' -ForegroundColor Green }
+    else { Write-Host '  등록하지 못했습니다. 위의 [실패] 내용을 확인하세요.' -ForegroundColor Red }
     $more = Read-Host '  키를 하나 더 등록할까요? (y/n)'
     if ($more -notmatch '^(y|yes|ㅛ|예|네|응)$') { break }
 }
@@ -543,13 +553,23 @@ Add-Step @{ Key = 'shortcuts'; Name = 'cc·cx 바로가기 (묻지 않고 실행
     } }
 
 Add-Step @{ Key = 'herdr'; Name = 'Herdr'; Desc = "공식 설치 명령: $HerdrInstallCmd (관리자 필요 없음)"
-    Check = { Test-Path (Join-Path $env:LOCALAPPDATA 'Programs\herdr-app\herdr-app.exe') }
+    Check = { (Test-Path (Join-Path $env:LOCALAPPDATA 'Programs\herdr-app\herdr-app.exe')) -and (Test-Cmd 'hc') }   # 앱과 본체(hc)가 둘 다 있어야 끝난 것
     Run = {
-        $r = Invoke-ChildPs $HerdrInstallCmd
-        Write-Log $r.Out
-        Update-SessionPath
         $app = Join-Path $env:LOCALAPPDATA 'Programs\herdr-app\herdr-app.exe'
-        if (-not (Test-Path $app)) { throw "herdr-app.exe 가 생기지 않았습니다. $($r.Out)" }
+        if (-not (Test-Path $app)) {
+            $r = Invoke-ChildPs $HerdrInstallCmd
+            Write-Log $r.Out
+            if (-not (Test-Path $app)) { throw "herdr-app.exe 가 생기지 않았습니다. $($r.Out)" }
+        }
+        Update-SessionPath
+        if (-not (Get-HcPath)) {
+            Say-Info 'Herdr 본체(hc)가 빠져 있어 따로 설치합니다.'
+            $r = Invoke-ChildPs $HerdrCoreCmd
+            Write-Log $r.Out
+            Update-SessionPath
+            if (-not (Get-HcPath)) { throw "Herdr 앱은 있지만 본체(hc)가 설치되지 않았습니다. 인터넷 연결을 확인하고 다시 실행하세요. $($r.Out)" }
+        }
+        if (-not (Test-Cmd 'hc')) { Add-UserPath (Split-Path (Get-HcPath)) }
         $lnk = Join-Path ([Environment]::GetFolderPath('Programs')) 'Herdr.lnk'
         if (Test-Path $lnk) { Say-Ok '시작 메뉴에 Herdr 가 있습니다.' } else { Say-Warn '시작 메뉴 바로가기를 찾지 못했습니다. 실행은 herdr-app 으로 할 수 있어요.' }
         $h = Invoke-ChildPs 'hc --help'
@@ -620,15 +640,30 @@ Add-Step @{ Key = 'tslogin'; Name = 'Tailscale 로그인 + 100.x 주소'; Desc =
         'GUIDE'
     } }
 
+function Test-DevFirewallRule {
+    # 같은 이름의 규칙이 있고, 전부 TCP 개발 포트로 좁혀져 있어야 참 (예전 판의 '모든 포트' 규칙이면 거짓)
+    $rules = @(Get-NetFirewallRule -DisplayName $FirewallRuleName -ErrorAction SilentlyContinue)
+    if (-not $rules) { return $false }
+    foreach ($r in $rules) {
+        $pf = $r | Get-NetFirewallPortFilter
+        if ($pf.Protocol -ne 'TCP' -or (@($pf.LocalPort) -join ',') -ne ($DevPorts -join ',')) { return $false }
+    }
+    return $true
+}
 Add-Step @{ Key = 'firewall'; Name = 'Tailscale 기기에만 개발 서버 열기'; Admin = $true; Optional = $true; Default = $true
-    Desc = "방화벽 규칙 '$FirewallRuleName' (들어오는 연결, $TailscaleRange 에서만 허용)"
-    Check = { [bool](Get-NetFirewallRule -DisplayName $FirewallRuleName -ErrorAction SilentlyContinue) }
+    Desc = "방화벽 규칙 '$FirewallRuleName' (들어오는 연결, $TailscaleRange 에서 개발 서버 포트만 허용: $($DevPorts -join ', '))"
+    Check = { Test-DevFirewallRule }
     Run = {
-        $body = "New-NetFirewallRule -DisplayName '$FirewallRuleName' -Direction Inbound -RemoteAddress '$TailscaleRange' -Action Allow | Out-Null"
+        # 예전 판은 모든 포트를 열었다 → 새 규칙을 먼저 만들고, 성공하면 예전 규칙을 지운다
+        $body = @(
+            "`$old = @(Get-NetFirewallRule -DisplayName '$FirewallRuleName' -ErrorAction SilentlyContinue)"
+            "New-NetFirewallRule -DisplayName '$FirewallRuleName' -Direction Inbound -Protocol TCP -LocalPort @('$($DevPorts -join "','")') -RemoteAddress '$TailscaleRange' -Action Allow | Out-Null"
+            "if (`$old) { `$old | Remove-NetFirewallRule }"
+        ) -join "`r`n"
         $o = Invoke-Elevated $body
         Write-Log $o
         if ($o -match 'ERROR\|(.+)') { throw $Matches[1].Trim() }
-        if (-not (Get-NetFirewallRule -DisplayName $FirewallRuleName -ErrorAction SilentlyContinue)) { throw '규칙이 만들어지지 않았습니다.' }
+        if (-not (Test-DevFirewallRule)) { throw '규칙이 만들어지지 않았습니다.' }
         'OK'
     } }
 
@@ -639,7 +674,7 @@ Add-Step @{ Key = 'loginlink'; Name = '바탕화면 [호야 설치기 로그인]
         $desk = [Environment]::GetFolderPath('Desktop')
         $sh = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $desk '호야 설치기 로그인.lnk'))
         $sh.TargetPath = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
-        $sh.Arguments = '-NoProfile -ExecutionPolicy Bypass -c "irm ' + $LatestPs1Url + ' -OutFile $env:TEMP\hoyakit.ps1; & $env:TEMP\hoyakit.ps1 -Login"'
+        $sh.Arguments = '-NoProfile -ExecutionPolicy Bypass -c "irm ' + $LatestPs1Url + ' -OutFile ([IO.Path]::GetTempPath()+''hoyakit.ps1''); & ([IO.Path]::GetTempPath()+''hoyakit.ps1'') -Login"'
         $sh.WorkingDirectory = $env:USERPROFILE
         $sh.Description = '호야 설치기 — 계정 로그인·작동 확인'
         $sh.Save()
@@ -659,6 +694,18 @@ Add-Step @{ Key = 'keyhelper'; Name = '키 등록 도우미 만들기'; Desc = "
         $sh.Description = '호야 설치기 — 다른 기기의 SSH 공개 키 등록 (관리자)'
         $sh.Save()
         Say-Ok '바탕화면에 [SSH 키 등록] 바로가기를 만들었습니다.'
+        'OK'
+    } }
+
+Add-Step @{ Key = 'sshclient'; Name = 'OpenSSH 클라이언트'; Admin = $true; Desc = 'ssh · ssh-keygen 이 없을 때만 Add-WindowsCapability OpenSSH.Client'
+    Check = { (Test-Cmd 'ssh.exe') -and (Test-Cmd 'ssh-keygen.exe') }
+    Run = {
+        $o = Invoke-Elevated "Add-WindowsCapability -Online -Name 'OpenSSH.Client~~~~0.0.1.0' | Out-Null"
+        Write-Log $o
+        if ($o -match 'ERROR\|(.+)') { throw $Matches[1].Trim() }
+        Update-SessionPath
+        if (-not (Test-Cmd 'ssh.exe')) { Add-UserPath (Join-Path $env:WINDIR 'System32\OpenSSH') }
+        if (-not ((Test-Cmd 'ssh.exe') -and (Test-Cmd 'ssh-keygen.exe'))) { throw 'ssh 를 찾지 못했습니다. 설정 → 앱 → 선택적 기능 → OpenSSH 클라이언트 를 추가하세요.' }
         'OK'
     } }
 
@@ -714,20 +761,23 @@ Add-Step @{ Key = 'remotekey'; Name = '작업 PC 에 키 자동 등록'; Optiona
             $mac = "mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && (grep -qxF '$k' ~/.ssh/authorized_keys && echo HOYA:SKIP || (echo '$k' >> ~/.ssh/authorized_keys && echo HOYA:ADD))"
             $o = & ssh.exe -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 $addr $mac 2>&1 | ForEach-Object { "$_" } | Out-String
         } else {
-            $remote = $RegisterCore + "`r`n" + "Write-Output ('HOYA:' + (Add-HoyaKey '" + ($k -replace "'", "''") + "'))"
+            # 윈도우 명령 한 줄은 8191자까지라 들여쓰기를 빼고 보낸다
+            $remote = ($RegisterCore -replace '(?m)^[ \t]+', '') + "`r`n" + "Write-Output ('HOYA:' + (Add-HoyaKey '" + ($k -replace "'", "''") + "'))"
             $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($remote))
+            if ($enc.Length -gt 8000) { throw '공개 키가 너무 길어 자동 등록을 못 합니다. 작업 PC 의 [SSH 키 등록] 으로 직접 등록하세요.' }
             Say-Info "$addr 에 접속합니다. 작업 PC 의 윈도우 비밀번호를 입력하세요."
             $o = & ssh.exe -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 $addr "powershell -NoProfile -NonInteractive -EncodedCommand $enc" 2>&1 | ForEach-Object { "$_" } | Out-String
         }
         Write-Log $o
-        if ($o -notmatch 'HOYA:(\S+)') { throw "등록 결과를 받지 못했습니다. 주소·비밀번호·작업 PC 의 sshd 를 확인하세요. $($o.Trim())" }
-        $res = $Matches[1]
+        if ($o -notmatch 'HOYA:([^\r\n]+)') { throw "등록 결과를 받지 못했습니다. 주소·비밀번호·작업 PC 의 sshd 를 확인하세요. $($o.Trim())" }
+        $res = $Matches[1].Trim()
+        if ($res -eq 'BADKEY') { throw '작업 PC 가 공개 키 모양을 알아보지 못했습니다.' }
         foreach ($p in ($res -split ';')) {
             $f = $p -split '\|'
             $where = if ($f.Count -gt 1) { $f[1] } else { '~/.ssh/authorized_keys' }
-            switch ($f[0]) { 'ADD' { Say-Ok "등록: $where" } 'SKIP' { Say-Skip "이미 있음: $where" } 'ACL' { Say-Ok "권한 정리: $($f[1])" } default { Say-Warn ($f -join ' ') } }
+            switch ($f[0]) { 'RESULT' {} 'ADD' { Say-Ok "등록: $where" } 'SKIP' { Say-Skip "이미 있음: $where" } 'ACL' { Say-Ok "권한 정리: $($f[1])" } default { Say-Warn ($f -join ' ') } }
         }
-        if ($res -match 'FAIL\|.*ProgramData') { Say-Warn '관리자 계정용 파일 등록이 실패했습니다. 작업 PC 에서 [SSH 키 등록] 바로가기로 직접 등록하세요.' }
+        if ($res -like 'RESULT|FAIL*') { throw '작업 PC 에 키를 등록하지 못했습니다. 작업 PC 의 [SSH 키 등록] 바로가기로 직접 등록하세요.' }
         'OK'
     } }
 
@@ -758,7 +808,7 @@ function Invoke-Hc([string[]]$HcArgs) {
     return @{ Code = $LASTEXITCODE; Out = $o.Trim() }
 }
 
-Add-Step @{ Key = 'herdrcore'; Name = 'Herdr 서버 켜기'; Desc = 'hc server status → 꺼져 있으면 hc server start (다른 기기가 붙을 Herdr 본체)'
+Add-Step @{ Key = 'herdrcore'; Name = 'Herdr 서버 켜기'; Desc = 'hc server status → 꺼져 있으면 hc server start (에이전트가 실제로 도는 Herdr 본체)'
     Check = { (Invoke-Hc @('server', 'status', '--json')).Code -eq 0 }
     Run = {
         if (-not (Get-HcPath)) { throw 'hc 가 없습니다. Herdr 를 먼저 설치하세요.' }
@@ -768,6 +818,20 @@ Add-Step @{ Key = 'herdrcore'; Name = 'Herdr 서버 켜기'; Desc = 'hc server s
         Say-Ok 'Herdr 서버가 켜져 있습니다.'; 'OK'
     } }
 
+function Get-JsonStrings($Node) {
+    # 안에 든 글자 값만 모은다 (user·host 같은 항목 이름은 빼고)
+    if ($Node -is [string]) { return $Node }
+    if ($Node -is [array]) { foreach ($x in $Node) { Get-JsonStrings $x } }
+    elseif ($Node -is [Management.Automation.PSCustomObject]) { foreach ($p in $Node.PSObject.Properties) { Get-JsonStrings $p.Value } }
+}
+function Test-SameMachine($Machine, [string]$Addr) {
+    # 등록된 기기의 사용자와 주소가 둘 다 같아야 같은 기기로 본다
+    $u, $h = $Addr -split '@', 2
+    $vals = @(Get-JsonStrings $Machine)
+    $re = '(?<![\w.@\\-])' + [regex]::Escape($Addr) + '(?![\w.-])'
+    if (@($vals | Where-Object { $_ -match $re })) { return $true }
+    return (($vals -contains $u) -and ($vals -contains $h))
+}
 Add-Step @{ Key = 'herdrmachine'; Name = 'Herdr 에 작업 PC 연결'; Desc = 'hc machine add 사용자@주소 --name work-pc → hc exec --on work-pc hostname 으로 확인'
     Check = { $false }
     Run = {
@@ -780,9 +844,8 @@ Add-Step @{ Key = 'herdrmachine'; Name = 'Herdr 에 작업 PC 연결'; Desc = 'h
         try { $m = @(($ls.Out | ConvertFrom-Json).machines) | Where-Object { $_.name -eq $name } | Select-Object -First 1 } catch {}
         if ($m) {
             $have = $true
-            $hostPart = ($addr -split '@')[-1]
-            if (($m | ConvertTo-Json -Depth 10 -Compress) -notmatch [regex]::Escape($hostPart)) {
-                Say-Warn "Herdr 의 '$name' 는 다른 주소로 등록돼 있습니다."
+            if (-not (Test-SameMachine $m $addr)) {
+                Say-Warn "Herdr 의 '$name' 는 다른 주소나 다른 사용자로 등록돼 있습니다."
                 if ($DryRun) { Say-Info "(물어봄) 새 주소($addr)로 바꿀까요?" }
                 elseif (Ask-YesNo "새 주소($addr)로 바꿀까요? (예전 등록은 지워져요. 그쪽 터미널은 계속 돌아요)" $true) {
                     $rm = Invoke-Hc @('machine', 'rm', $name); Write-Log $rm.Out
@@ -862,6 +925,13 @@ function Set-CodexBypassFile {
     if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Force $dir | Out-Null }
     $lines = New-Object System.Collections.Generic.List[string]
     if (Test-Path $f) { foreach ($l in [IO.File]::ReadAllLines($f)) { $lines.Add($l) } }
+    foreach ($l in $lines) {
+        # 여러 줄에 걸친 값이 있으면 어디까지가 '맨 위 설정' 인지 확실하지 않다 → 망가뜨리지 않게 손대지 않는다
+        if ($l -match '^\s*#') { continue }
+        $bare = $l -replace '"(\\.|[^"\\])*"|''[^'']*''', '' -replace '#.*$', ''   # 글자 값·주석을 뺀 뒤 괄호가 열린 채 끝나는지 본다
+        if ($l -match '"{3}|''{3}' -or ($bare -split '\[').Count -gt ($bare -split '\]').Count) { throw "Codex 설정에 여러 줄짜리 값이 있어 자동으로 고치지 않았습니다. $f 맨 위에 approval_policy = `"never`" 와 sandbox_mode = `"danger-full-access`" 를 직접 넣으세요." }
+        if ($l -match '^\s*\[') { break }
+    }
     Backup-File $f
     $want = [ordered]@{ approval_policy = '"never"'; sandbox_mode = '"danger-full-access"' }
     for ($i = 0; $i -lt $lines.Count; $i++) {
@@ -971,7 +1041,8 @@ function Set-GitIdentityFromGitHub {
     if ($login -notmatch '^[\w\-]+$' -or $id -notmatch '^\d+$') { Say-Warn 'GitHub 계정 정보를 읽지 못해 git 이름 설정은 건너뜁니다.'; return }
     if (-not (git config --global --get user.name)) { git config --global user.name $login }
     if (-not (git config --global --get user.email)) { git config --global user.email "$id+$login@users.noreply.github.com" }
-    Say-Ok "git 이름·이메일을 GitHub 계정($login)으로 맞췄습니다."
+    Say-Ok 'git 이름·이메일을 GitHub 계정으로 맞췄습니다.'
+    Write-Host "      계정: $login" -ForegroundColor Gray   # 계정 이름은 화면에만 (기록 파일에는 남기지 않음)
 }
 
 function Get-LoginAccount([string]$Key) {
@@ -1106,7 +1177,7 @@ function Invoke-AccountSwitch([string[]]$Keys) {
     $script:Switched = @()
     $list = @()
     foreach ($k in $Keys) { $list += @{ Key = $k; Name = $Logins[$k].Name; Site = $Logins[$k].Site; Account = (Get-LoginAccount $k) } }
-    if ((Get-TailscaleExe) -and (Get-TailscaleIp)) { $list += @{ Key = 'tailscale'; Name = 'Tailscale'; Site = 'login.tailscale.com'; Account = (Get-TailscaleAccount) } }
+    if ($RoleKey -ne 'Herdr' -and (Get-TailscaleExe) -and (Get-TailscaleIp)) { $list += @{ Key = 'tailscale'; Name = 'Tailscale'; Site = 'login.tailscale.com'; Account = (Get-TailscaleAccount) } }
     if (-not $list) { return }
     Say-Info '이미 로그인된 계정:'
     foreach ($x in $list) { Write-Host ("        {0,-16} {1}" -f $x.Name, $(if ($x.Account) { $x.Account } else { '(계정 이름은 확인 못 함)' })) }
@@ -1179,7 +1250,7 @@ function Open-Apps {
     if (Test-Path $herdr) { $apps += @{ Name = 'Herdr'; Path = $herdr } }
     $code = Join-Path $env:LOCALAPPDATA 'Programs\Microsoft VS Code\Code.exe'
     if (-not (Test-Path $code)) { $code = Join-Path $env:ProgramFiles 'Microsoft VS Code\Code.exe' }
-    if (Test-Path $code) { $apps += @{ Name = 'VS Code'; Path = $code } }
+    if ((Test-Path $code) -and $RoleKey -ne 'Herdr') { $apps += @{ Name = 'VS Code'; Path = $code } }
     if (-not $apps) { return }
     Say ''
     if (-not (Ask-YesNo "$(($apps | ForEach-Object { $_.Name }) -join ' · ') 을(를) 지금 열까요?" $true)) { return }
@@ -1198,7 +1269,8 @@ $Roles = [ordered]@{
     '작업PC' = @{ Title = '작업 PC (항상 켜 두고 에이전트가 실제로 도는 PC)'; ClaudeSettings = $true
                   Steps = $BasicKeys + @('herdr', 'herdrcore', 'sleep', 'sshd', 'password', 'tailscale', 'tslogin', 'firewall', 'keyhelper') }
     '조종PC' = @{ Title = '조종 PC (원격으로 지시만 하는 PC)'; ClaudeSettings = $false
-                  Steps = @('git', 'gitsetup', 'vscode', 'claude', 'bypass', 'shortcuts', 'loginlink', 'tailscale', 'tslogin', 'herdr', 'sshkey', 'pubkey', 'remotekey', 'sshtest', 'herdrmachine') }
+                  Steps = @('git', 'gitsetup', 'node', 'npmpath', 'vscode', 'claude', 'bypass', 'shortcuts', 'loginlink', 'tailscale', 'tslogin', 'herdr', 'sshclient', 'sshkey', 'pubkey', 'remotekey', 'sshtest', 'herdrmachine') }
+    'Herdr'  = @{ Title = '기본 + Herdr (이 PC 에서만, 원격 없음)'; Steps = $BasicKeys + @('herdr', 'herdrcore'); ClaudeSettings = $false }
 }
 
 # ═══════════════════════════════════════════════════════════════
@@ -1230,6 +1302,7 @@ foreach ($scope in 'MachinePolicy', 'UserPolicy') {
     }
 }
 
+$RoleKey = $Role   # -Login 과 같이 써도 역할별 차이(5번은 Tailscale·VS Code 제외)가 적용되게 먼저 정한다
 if ($Login) {
     Invoke-AccountLogins
     Test-AllWorking
@@ -1237,22 +1310,22 @@ if ($Login) {
     Say ''
     Say '  ═══════════════ 결과 ═══════════════' 'Green'
     $t = $Results | Format-Table -AutoSize -Wrap | Out-String; Write-Host $t; Write-Log $t
-    if (-not $DryRun) { [void](Read-Host '  Enter 를 누르면 끝납니다') }
+    if (-not $DryRun -and -not $PSBoundParameters.ContainsKey('Role')) { [void](Read-Host '  Enter 를 누르면 끝납니다') }
     return
 }
 
 # 역할 고르기
 $selected = @()
 $roleInfo = $null
-$RoleKey = $Role
 if (-not $RoleKey) {
     Say '  이 PC 의 역할을 골라 주세요.' 'White'
     Say '    1. 기본 개발 도구만'
     Say '    2. 작업 PC  — 집 PC 처럼 항상 켜 두고 에이전트가 실제로 도는 PC'
     Say '    3. 조종 PC  — 회사 PC·노트북처럼 원격으로 지시만 하는 PC'
     Say '    4. 직접 고르기'
-    do { $n = (Read-Host '  번호').Trim() } while ($n -notmatch '^[1-4]$')
-    $RoleKey = @{ '1' = '기본'; '2' = '작업PC'; '3' = '조종PC'; '4' = '직접' }[$n]
+    Say '    5. 기본 + Herdr — 1번에 Herdr 만 더함 (Tailscale·SSH 같은 원격 설정 없음)'
+    do { $n = (Read-Host '  번호').Trim() } while ($n -notmatch '^[1-5]$')
+    $RoleKey = @{ '1' = '기본'; '2' = '작업PC'; '3' = '조종PC'; '4' = '직접'; '5' = 'Herdr' }[$n]
 }
 Write-Log "역할: $RoleKey"
 

@@ -6,7 +6,7 @@
 #  실행 (터미널에 한 줄)
 #    /bin/bash -c "$(curl -fsSL https://github.com/Hoya101/hoyakit/releases/latest/download/install.sh)"
 #  옵션
-#    --role 작업PC | 조종PC | 기본   메뉴 없이 바로 그 역할로 실행 (work / control / basic 도 됨)
+#    --role 작업PC | 조종PC | 기본 | Herdr   메뉴 없이 바로 그 역할로 실행 (work / control / basic / herdr 도 됨)
 #    --dry-run                      아무것도 설치·변경하지 않고 할 일만 보여 줌
 #    --login                        설치는 건너뛰고 계정 로그인·계정 바꾸기 → 작동 확인 → 프로그램 열기만 함
 #
@@ -19,6 +19,7 @@
 BREW_INSTALL_URL='https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh'
 CLAUDE_INSTALL_CMD='curl -fsSL --retry 3 https://claude.ai/install.sh | bash'                 # Claude Code 공식
 HERDR_INSTALL_CMD='curl -fsSL --retry 3 https://releases.herdr.dev/app/install.sh | sh'      # herdr.dev/download
+HERDR_CORE_CMD='curl -fsSL --retry 3 https://releases.herdr.dev/core/install.sh | HC_INSTALL_DIR="$HOME/.local/bin" sh'   # 본체(hc)만 — 앱 설치기가 본체 설치에 실패해도 그냥 끝나서 따로 채운다
 F_GIT='git'; F_NODE='node'; F_GH='gh'; F_PYTHON='python@3.12'
 F_SUPABASE='supabase/tap/supabase'                                                 # Supabase 공식 맥 설치 방법
 C_VSCODE='visual-studio-code'; C_TAILSCALE='tailscale-app'; C_CODEX='codex'
@@ -47,9 +48,9 @@ while [ $# -gt 0 ]; do
   esac
 done
 case "$ROLE" in
-  ''|기본|작업PC|조종PC) ;;
-  basic) ROLE='기본' ;; work) ROLE='작업PC' ;; control) ROLE='조종PC' ;;
-  *) echo "--role 은 작업PC / 조종PC / 기본 중 하나입니다."; exit 2 ;;
+  ''|기본|작업PC|조종PC|Herdr) ;;
+  basic) ROLE='기본' ;; work) ROLE='작업PC' ;; control) ROLE='조종PC' ;; herdr) ROLE='Herdr' ;;
+  *) echo "--role 은 작업PC / 조종PC / 기본 / Herdr 중 하나입니다."; exit 2 ;;
 esac
 
 # ═══ 화면·기록 도우미 ═══
@@ -101,10 +102,18 @@ ssh_tips() {
 }
 
 # 로그인 셸(zsh) 설정 파일에 한 줄 넣기 — 이미 있으면 그대로 둠
+profile_file() {  # 새 터미널이 읽는 설정 파일 — zsh 는 .zprofile, bash 는 있는 것 중 먼저 읽는 것
+  local f
+  case "${SHELL:-}" in
+    */bash) for f in .bash_profile .bash_login .profile; do [ -f "$HOME/$f" ] && { echo "$HOME/$f"; return; }; done
+            echo "$HOME/.bash_profile" ;;
+    *) echo "$HOME/.zprofile" ;;
+  esac
+}
 ensure_profile_line() {
-  local line="$1" f="$HOME/.zprofile"
+  local line="$1" f; f=$(profile_file)
   touch "$f"
-  grep -qsF "$line" "$f" || { printf '\n# 호야 설치기\n%s\n' "$line" >> "$f"; info "~/.zprofile 에 추가: $line"; }
+  grep -qsF "$line" "$f" || { printf '\n# 호야 설치기\n%s\n' "$line" >> "$f"; info "${f/#$HOME/~} 에 추가: $line"; }
 }
 ensure_local_bin() {
   mkdir -p "$LOCAL_BIN"
@@ -117,6 +126,11 @@ load_brew() {
     [ -x "$b" ] && { eval "$("$b" shellenv)"; return 0; }
   done
   return 1
+}
+brew_path_ok() {  # 새 터미널에서도 brew 를 찾는지 — 인텔 맥의 /usr/local/bin 은 기본 경로라 괜찮다
+  [ -x /opt/homebrew/bin/brew ] || return 0
+  grep -qs 'brew shellenv' "$(profile_file)" && return 0
+  case "${SHELL:-}" in */bash) return 1 ;; *) grep -qs 'brew shellenv' "$HOME/.zshrc" ;; esac
 }
 brew_formula() { brew install "$1" || { ERR="brew install $1 실패"; return 1; }; }
 brew_cask()    { brew install --cask "$1" || { ERR="brew install --cask $1 실패"; return 1; }; }
@@ -135,39 +149,43 @@ ts_ip() { local t; t=$(ts_cli); [ -n "$t" ] || return 1; "$t" ip -4 2>/dev/null 
 
 # ═══ 키 등록 — 윈도우 작업 PC 로 보낼 파워셸 코드 (install.ps1 의 RegisterCore 와 같은 내용) ═══
 read -r -d '' PS_CORE <<'PSEOF'
-function Add-HoyaKey([string]$Key) {
+function Add-HoyaKey([string]$Key, [string]$UserDir = $env:USERPROFILE, [string]$Kind = '') {
+    $ErrorActionPreference = 'Stop'
     $Key = ($Key -replace '\s+', ' ').Trim().Trim('"').Trim("'")
     if ($Key -notmatch '^(ssh-ed25519|ssh-rsa) [A-Za-z0-9+/=]+( .*)?$') { return 'BADKEY' }
-    $out = @()
-    $targets = @(
-        @{ Path = (Join-Path $env:ProgramData 'ssh\administrators_authorized_keys'); Admin = $true },
-        @{ Path = (Join-Path $env:USERPROFILE '.ssh\authorized_keys'); Admin = $false }
-    )
+    if (-not $Kind) { $Kind = if ((& "$env:SystemRoot\System32\whoami.exe" /groups /fo csv /nh) -match 'S-1-5-32-544') { 'admin' } else { 'user' } }
+    $paths = @(Join-Path $UserDir '.ssh\authorized_keys')
+    if ($Kind -eq 'admin') { $paths = @(Join-Path $env:ProgramData 'ssh\administrators_authorized_keys') + $paths }
+    $out = @(); $good = @()
     $body = ($Key -split ' ')[1]
-    foreach ($t in $targets) {
+    foreach ($p in $paths) {
         try {
-            $dir = Split-Path $t.Path
-            if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Force $dir | Out-Null }
-            $lines = @()
-            if (Test-Path $t.Path) { $lines = @(Get-Content -LiteralPath $t.Path -ErrorAction SilentlyContinue) }
-            if ($lines | Where-Object { $_ -like "*$body*" }) { $out += "SKIP|$($t.Path)" }
+            $dir = Split-Path $p
+            if (-not (Test-Path -LiteralPath $dir)) { [void][IO.Directory]::CreateDirectory($dir) }
+            $raw = ''
+            if (Test-Path -LiteralPath $p) { $raw = [IO.File]::ReadAllText($p) }
+            if ($raw.Contains($body)) { $out += "SKIP|$p" }
             else {
-                $enc = New-Object System.Text.UTF8Encoding $false
-                $prefix = ''
-                if ((Test-Path $t.Path) -and (Get-Item $t.Path).Length -gt 0) {
-                    $raw = [IO.File]::ReadAllText($t.Path)
-                    if (-not $raw.EndsWith("`n")) { $prefix = "`r`n" }
+                $pre = if ($raw -and -not $raw.EndsWith("`n")) { "`r`n" } else { '' }
+                [IO.File]::AppendAllText($p, $pre + $Key + "`r`n")
+                $out += "ADD|$p"
+            }
+            if ($p -like '*administrators_authorized_keys') {
+                $fs = New-Object Security.AccessControl.FileSecurity
+                $fs.SetAccessRuleProtection($true, $false)
+                foreach ($id in 'S-1-5-18', 'S-1-5-32-544') {
+                    $sid = New-Object Security.Principal.SecurityIdentifier $id
+                    $fs.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', 'Allow')))
                 }
-                [IO.File]::AppendAllText($t.Path, $prefix + $Key + "`r`n", $enc)
-                $out += "ADD|$($t.Path)"
+                $fs.SetOwner($sid)
+                [IO.File]::SetAccessControl($p, $fs)
+                $out += "ACL|$p"
             }
-            if ($t.Admin) {
-                & icacls.exe $t.Path /inheritance:r /grant 'Administrators:F' /grant 'SYSTEM:F' | Out-Null
-                if ($LASTEXITCODE -ne 0) { $out += "ACLFAIL|$($t.Path)" } else { $out += "ACL|$($t.Path)" }
-            }
-        } catch { $out += "FAIL|$($t.Path)|$($_.Exception.Message)" }
+            $good += $p
+        } catch { $out += "FAIL|$p|" + ($_.Exception.Message -replace '[;|\s]+', ' ') }
     }
-    return ($out -join ';')
+    $res = if ($good -contains $paths[0]) { 'OK' } else { 'FAIL' }
+    return ((@("RESULT|$res") + $out) -join ';')
 }
 PSEOF
 
@@ -231,17 +249,19 @@ meta() {
     pubkey)    echo "공개 키 보여주기 + 복사^id_ed25519.pub 를 화면에 보여 주고 클립보드(pbcopy)에 복사^0^0^y^" ;;
     remotekey) echo "작업 PC 에 키 자동 등록^작업 PC 주소(사용자@100.x.x.x) 입력 → 비밀번호 로그인 한 번으로 등록 (윈도우·맥 모두)^0^1^y^" ;;
     sshtest)   echo "비밀번호 없이 접속 테스트^ssh -o BatchMode=yes 사용자@주소 \"echo ok\"^0^0^y^" ;;
-    herdrcore) echo "Herdr 서버 켜기^hc server status → 꺼져 있으면 hc server start (다른 기기가 붙을 Herdr 본체)^0^0^y^" ;;
+    herdrcore) echo "Herdr 서버 켜기^hc server status → 꺼져 있으면 hc server start (에이전트가 실제로 도는 Herdr 본체)^0^0^y^" ;;
     herdrmachine) echo "Herdr 에 작업 PC 연결^hc machine add 사용자@주소 --name work-pc → hc exec --on work-pc hostname 으로 확인^0^0^y^" ;;
   esac
 }
 field() { meta "$1" | cut -d'^' -f"$2"; }
 
+herdr_app() { [ -d "$HOME/Applications/Herdr.app" ] || [ -d /Applications/Herdr.app ]; }
+
 # ═══ 이미 있는지 확인 — 있으면 0 ═══
 check() {
   case "$1" in
     clt)       xcode-select -p >/dev/null 2>&1 ;;
-    brew)      have brew || [ -x /opt/homebrew/bin/brew ] || [ -x /usr/local/bin/brew ] ;;
+    brew)      { have brew || [ -x /opt/homebrew/bin/brew ] || [ -x /usr/local/bin/brew ]; } && brew_path_ok ;;
     git)       have git ;;
     node)      have node ;;
     gh)        have gh ;;
@@ -255,7 +275,7 @@ check() {
     codex)     have codex ;;
     bypass)    { claude_bypass_on || ! have claude; } && { codex_bypass_on || ! have codex; } ;;
     shortcuts) { grep -qs "^alias cc=" "$HOME/.zshrc" || ! have claude; } && { grep -qs "^alias cx=" "$HOME/.zshrc" || ! have codex; } ;;
-    herdr)     [ -d "$HOME/Applications/Herdr.app" ] || [ -d /Applications/Herdr.app ] ;;
+    herdr)     herdr_app && { have hc || [ -x "$LOCAL_BIN/hc" ]; } ;;   # 앱과 본체(hc)가 둘 다 있어야 끝난 것
     herdrcore) have hc && hc server status --json </dev/null >/dev/null 2>&1 ;;
     remote)    have nc && nc -z -G 2 127.0.0.1 22 >/dev/null 2>&1 ;;
     tailscale) [ -d /Applications/Tailscale.app ] ;;
@@ -277,8 +297,10 @@ run() {
         sleep 15
       done ;;
     brew)
-      sudo_tips
-      /bin/bash -c "$(curl -fsSL "$BREW_INSTALL_URL")" < /dev/tty || { ERR='Homebrew 설치 스크립트가 오류로 끝났습니다.'; return 1; }
+      if ! load_brew; then
+        sudo_tips
+        /bin/bash -c "$(curl -fsSL "$BREW_INSTALL_URL")" < /dev/tty || { ERR='Homebrew 설치 스크립트가 오류로 끝났습니다.'; return 1; }
+      else info 'Homebrew 는 이미 있어 새 터미널용 경로만 넣습니다.'; fi
       load_brew || { ERR='brew 명령을 찾지 못했습니다.'; return 1; }
       ensure_profile_line "eval \"\$($(command -v brew) shellenv)\"" ;;
     git)       brew_formula "$F_GIT" || return 1 ;;
@@ -347,9 +369,16 @@ run() {
       fi
       ok "claude --version → $v" ;;
     herdr)
-      sh -c "$HERDR_INSTALL_CMD" || { ERR='Herdr 설치 명령이 오류로 끝났습니다.'; return 1; }
-      ensure_local_bin
-      check herdr || { ERR='Herdr.app 이 생기지 않았습니다.'; return 1; }
+      if ! herdr_app; then
+        sh -c "$HERDR_INSTALL_CMD" || { ERR='Herdr 설치 명령이 오류로 끝났습니다.'; return 1; }
+        herdr_app || { ERR='Herdr.app 이 생기지 않았습니다.'; return 1; }
+      fi
+      ensure_local_bin; hash -r 2>/dev/null
+      if ! check herdr; then
+        info 'Herdr 본체(hc)가 빠져 있어 따로 설치합니다.'
+        sh -c "$HERDR_CORE_CMD"; hash -r 2>/dev/null
+        check herdr || { ERR='Herdr 앱은 있지만 본체(hc)가 설치되지 않았습니다. 인터넷 연결을 확인하고 다시 실행하세요.'; return 1; }
+      fi
       ok 'Herdr.app 설치 확인 (Launchpad·응용 프로그램에서 열 수 있어요)'
       if hc --help >/dev/null 2>&1; then ok 'hc --help 실행 확인'; else warn 'hc --help 가 아직 실행되지 않습니다. 새 터미널 창에서 다시 확인하세요.'; fi ;;
     sleep)
@@ -415,18 +444,20 @@ run() {
           ssh-copy-id -i "$HOME/.ssh/id_ed25519.pub" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 "$WORK_ADDR" || { ERR='ssh-copy-id 가 실패했습니다. 주소·비밀번호·원격 로그인을 확인하세요.'; return 1; } ;;
         *)
           local q="'" enc
-          enc=$(printf '%s\r\nWrite-Output (%sHOYA:%s + (Add-HoyaKey %s%s%s))' "$PS_CORE" "$q" "$q" "$q" "$(printf '%s' "$PUBKEY" | sed "s/'/''/g")" "$q" | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n')
+          enc=$(printf '%s\r\nWrite-Output (%sHOYA:%s + (Add-HoyaKey %s%s%s))' "$(printf '%s\n' "$PS_CORE" | sed 's/^[ ]*//')" "$q" "$q" "$q" "$(printf '%s' "$PUBKEY" | sed "s/'/''/g")" "$q" | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n')
+          [ ${#enc} -le 8000 ] || { ERR='공개 키가 너무 길어 자동 등록을 못 합니다. 작업 PC 의 [SSH 키 등록] 으로 직접 등록하세요.'; return 1; }   # 윈도우 명령 한 줄은 8191자까지
           out=$(ssh -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 "$WORK_ADDR" "powershell -NoProfile -NonInteractive -EncodedCommand $enc" 2>&1)
           log "$out"
-          local res; res=$(printf '%s' "$out" | grep -o 'HOYA:[^[:space:]]*' | head -1 | sed 's/^HOYA://')
+          local res; res=$(printf '%s' "$out" | tr -d '\r' | LC_ALL=C grep -a '^HOYA:' | head -1 | LC_ALL=C sed 's/^HOYA://')
           [ -n "$res" ] || { ERR="등록 결과를 받지 못했습니다. 주소·비밀번호·작업 PC 의 sshd 를 확인하세요. $out"; return 1; }
+          [ "$res" = BADKEY ] && { ERR='작업 PC 가 공개 키 모양을 알아보지 못했습니다.'; return 1; }
           local IFS=';' p
           for p in $res; do
             case "$p" in
-              ADD\|*) ok "등록: ${p#ADD|}" ;; SKIP\|*) skip "이미 있음: ${p#SKIP|}" ;; ACL\|*) ok "권한 정리: ${p#ACL|}" ;; *) warn "$p" ;;
+              RESULT\|*) ;; ADD\|*) ok "등록: ${p#ADD|}" ;; SKIP\|*) skip "이미 있음: ${p#SKIP|}" ;; ACL\|*) ok "권한 정리: ${p#ACL|}" ;; *) warn "$p" ;;
             esac
           done
-          case "$res" in *FAIL*ProgramData*) warn '관리자 계정용 파일 등록이 실패했습니다. 작업 PC 의 [SSH 키 등록] 으로 직접 등록하세요.' ;; esac ;;
+          case "$res" in 'RESULT|FAIL'*) ERR='작업 PC 에 키를 등록하지 못했습니다. 작업 PC 의 [SSH 키 등록] 으로 직접 등록하세요.'; return 1 ;; esac ;;
       esac ;;
     sshtest)
       read_work_addr || return 11
@@ -451,14 +482,13 @@ for m in ms:
     if m.get("name")==n: print(json.dumps(m))' "$mname" 2>/dev/null)
       if [ -n "$mjson" ]; then
         already=1
-        case "$mjson" in
-          *"${WORK_ADDR##*@}"*) ;;
-          *) warn "Herdr 의 '$mname' 는 다른 주소로 등록돼 있습니다."
+        if ! same_machine "$mjson" "$WORK_ADDR"; then
+             warn "Herdr 의 '$mname' 는 다른 주소나 다른 사용자로 등록돼 있습니다."
              if ask_yn "새 주소($WORK_ADDR)로 바꿀까요? (예전 등록은 지워져요. 그쪽 터미널은 계속 돌아요)" y; then
                hc machine rm "$mname" </dev/null >/dev/null 2>&1 || { ERR="예전 '$mname' 를 지우지 못했습니다."; return 1; }
                already=0
-             fi ;;
-        esac
+             fi
+        fi
       fi
       if [ $already = 1 ]; then
         skip "Herdr 에 '$mname' 가 이미 있습니다."
@@ -475,6 +505,17 @@ for m in ms:
   return 0
 }
 
+same_machine() {  # same_machine JSON 사용자@주소 — 사용자와 주소가 둘 다 같아야 같은 기기
+  printf '%s' "$1" | python3 -c 'import json,re,sys
+a=sys.argv[1]; u,h=a.split("@",1)
+def vals(n):   # 안에 든 글자 값만 모은다 (user·host 같은 항목 이름은 빼고)
+    if isinstance(n,str): return [n]
+    if isinstance(n,dict): n=list(n.values())
+    return [v for x in n for v in vals(x)] if isinstance(n,list) else []
+v=vals(json.load(sys.stdin))
+ok=any(re.search(r"(?<![\w.@\\-])"+re.escape(a)+r"(?![\w.-])",x) for x in v) or (u in v and h in v)
+sys.exit(0 if ok else 1)' "$2"
+}
 WORK_ADDR=''; WORK_ASKED=0
 read_work_addr() {
   [ "$WORK_ASKED" = 1 ] && { [ -n "$WORK_ADDR" ]; return; }
@@ -520,8 +561,22 @@ PY
   info '되돌리기: settings.json 에서 "defaultMode": "bypassPermissions" 줄을 지우거나 settings.json.backup 으로 덮어쓰기'
 }
 codex_bypass_file() {
-  local d="${CODEX_HOME:-$HOME/.codex}" f
-  f="$d/config.toml"; mkdir -p "$d"; backup_file "$f" || return 1
+  local d="${CODEX_HOME:-$HOME/.codex}" f rc
+  f="$d/config.toml"; mkdir -p "$d"
+  python3 - "$f" <<'PY'
+import os, re, sys
+p = sys.argv[1]
+for l in (open(p, encoding='utf-8').read().splitlines() if os.path.exists(p) else []):
+    # 여러 줄에 걸친 값이 있으면 어디까지가 '맨 위 설정' 인지 확실하지 않다 → 망가뜨리지 않게 손대지 않는다
+    if re.match(r'\s*#', l): continue
+    bare = re.sub(r'#.*$', '', re.sub(r'"(\\.|[^"\\])*"|\'[^\']*\'', '', l))   # 글자 값·주석을 뺀 뒤 괄호가 열린 채 끝나는지 본다
+    if '"""' in l or "'''" in l or bare.count('[') > bare.count(']'): sys.exit(3)
+    if re.match(r'\s*\[', l): break
+PY
+  rc=$?
+  [ $rc = 3 ] && { ERR="Codex 설정에 여러 줄짜리 값이 있어 자동으로 고치지 않았습니다. $f 맨 위에 approval_policy = \"never\" 와 sandbox_mode = \"danger-full-access\" 를 직접 넣으세요."; return 1; }
+  [ $rc = 0 ] || { ERR='Codex config.toml 을 읽지 못했습니다.'; return 1; }
+  backup_file "$f" || return 1
   python3 - "$f" <<'PY' || { ERR='Codex config.toml 을 고치지 못했습니다.'; return 1; }
 import os, re, sys
 p = sys.argv[1]
@@ -538,19 +593,30 @@ PY
   ok "Codex 적용: $f"
   info '되돌리기: config.toml 에서 approval_policy · sandbox_mode 두 줄을 지우거나 config.toml.backup 으로 덮어쓰기'
 }
+dev_rule_line() { echo "- 개발 서버는 이 Mac 의 Tailscale 주소로만 띄운다 (Next: -H $1 / Vite: --host $1). 0.0.0.0 은 같은 와이파이에도 열리니 쓰지 않는다"; }
 claude_dev_rule() {
   local f="$HOME/.claude/CLAUDE.md" ip="${TS_IP:-}"
   [ -z "$ip" ] && [ "$DRYRUN" = 0 ] && ip=$(ts_ip)
   if [ -z "$ip" ]; then
     [ "$DRYRUN" = 1 ] && ip='100.x.x.x' || { add_result '개발 서버 원격 확인 규칙' '건너뜀' 'Tailscale 주소 없음'; return; }
   fi
-  info '개발 서버를 0.0.0.0 으로 띄우고, 브라우저 대신 Tailscale 주소만 알려 주는 규칙을 CLAUDE.md 에 넣습니다.'
+  info '개발 서버를 이 Mac 의 Tailscale 주소로만 띄우고, 브라우저 대신 그 주소만 알려 주는 규칙을 CLAUDE.md 에 넣습니다.'
   ask_yn "개발 서버 원격 확인 규칙을 넣을까요? (주소 $ip)" n || { add_result '개발 서버 원격 확인 규칙' '건너뜀' '선택 안 함'; return; }
   [ "$DRYRUN" = 1 ] && { add_result '개발 서버 원격 확인 규칙' '미리보기' "$f 끝에 추가"; return; }
   mkdir -p "$HOME/.claude"; touch "$f"
-  if grep -qF "$CLAUDE_RULE_TITLE" "$f"; then skip '이미 같은 제목이 있습니다.'; add_result '개발 서버 원격 확인 규칙' '이미 있음' ''; return; fi
+  if grep -qF "$CLAUDE_RULE_TITLE" "$f"; then
+    local oldl='- 개발 서버는 항상 0.0.0.0 으로 띄운다 (Next: -H 0.0.0.0 / Vite: --host)' t
+    if grep -qxF -e "$oldl" "$f" && t=$(mktemp); then
+      # 예전 판이 넣은 줄만 새 규칙으로 바꾼다 (0.0.0.0 은 같은 와이파이의 다른 기기에도 열린다)
+      if awk -v o="$oldl" -v n="$(dev_rule_line "$ip")" -v ip="$ip" '$0==o{print n;next} /^- 서버를 띄우면 브라우저를 열지 말고 http:\/\/100\.[0-9.]+:포트 주소만 알려준다$/{sub(/100\.[0-9.]+/,ip)} {print}' "$f" > "$t" && cat "$t" > "$f"; then
+        rm -f "$t"; ok "예전 규칙(0.0.0.0)을 Tailscale 주소로 바꿨습니다: $f"; add_result '개발 서버 원격 확인 규칙' '설치됨' "$ip"; return
+      fi
+      rm -f "$t"; warn "예전 규칙(0.0.0.0)을 못 바꿨습니다. $f 를 확인하세요."
+    fi
+    skip '이미 같은 제목이 있습니다.'
+    add_result '개발 서버 원격 확인 규칙' '이미 있음' ''; return; fi
   [ -s "$f" ] && [ "$(tail -c1 "$f" | od -An -c | tr -d ' ')" != '\n' ] && printf '\n' >> "$f"
-  printf '\n%s\n- 개발 서버는 항상 0.0.0.0 으로 띄운다 (Next: -H 0.0.0.0 / Vite: --host)\n- 서버를 띄우면 브라우저를 열지 말고 http://%s:포트 주소만 알려준다\n' "$CLAUDE_RULE_TITLE" "$ip" >> "$f"
+  printf '\n%s\n%s\n- 서버를 띄우면 브라우저를 열지 말고 http://%s:포트 주소만 알려준다\n' "$CLAUDE_RULE_TITLE" "$(dev_rule_line "$ip")" "$ip" >> "$f"
   ok "추가: $f"; add_result '개발 서버 원격 확인 규칙' '설치됨' "$ip"
 }
 
@@ -614,7 +680,8 @@ git_identity_from_github() {
   case "$id" in ''|*[!0-9]*) warn 'GitHub 계정 정보를 읽지 못해 git 이름 설정은 건너뜁니다.'; return 0 ;; esac
   [ -n "$(git config --global --get user.name)" ] || git config --global user.name "$login"
   [ -n "$(git config --global --get user.email)" ] || git config --global user.email "$id+$login@users.noreply.github.com"
-  ok "git 이름·이메일을 GitHub 계정($login)으로 맞췄습니다."
+  ok 'git 이름·이메일을 GitHub 계정으로 맞췄습니다.'
+  printf '      계정: %s\n' "$login"   # 계정 이름은 화면에만 (기록 파일에는 남기지 않음)
 }
 # 지금 연결된 계정 이름. 알려 주지 않는 도구(Supabase·Codex)는 빈 글자
 login_account() {
@@ -730,14 +797,14 @@ update_rule_ip() {
   local f="$HOME/.claude/CLAUDE.md" t
   grep -qsF "http://$1:포트" "$f" || return 0
   t=$(mktemp) || return 0
-  if sed "s#http://${1//./\\.}:포트#http://$2:포트#g" "$f" > "$t" && cat "$t" > "$f"; then ok "CLAUDE.md 의 개발 서버 주소도 $2 로 바꿨습니다."; else warn 'CLAUDE.md 주소를 못 바꿨습니다.'; fi
+  if sed -e "s#http://${1//./\\.}:포트#http://$2:포트#g" -e "s#(Next: -H ${1//./\\.} / Vite: --host ${1//./\\.})#(Next: -H $2 / Vite: --host $2)#g" "$f" > "$t" && cat "$t" > "$f"; then ok "CLAUDE.md 의 개발 서버 주소도 $2 로 바꿨습니다."; else warn 'CLAUDE.md 주소를 못 바꿨습니다.'; fi
   rm -f "$t"
 }
 SWITCHED=''
 account_switch() {  # account_switch 로그인된도구들… — 계정을 보여 주고 바꿀 것만 바꾼다
   local k i keys=() names=() accts=() pick=()
   for k in "$@"; do keys+=("$k"); names+=("$(login_name $k)"); accts+=("$(login_account $k)"); done
-  if [ -n "$(ts_ip)" ]; then keys+=(tailscale); names+=(Tailscale); accts+=("$(login_account tailscale)"); fi
+  if [ "$ROLE" != Herdr ] && [ -n "$(ts_ip)" ]; then keys+=(tailscale); names+=(Tailscale); accts+=("$(login_account tailscale)"); fi
   [ ${#keys[@]} -gt 0 ] || return 0
   info '이미 로그인된 계정:'
   for i in "${!keys[@]}"; do printf '        %-16s %s\n' "${names[$i]}" "${accts[$i]:-(계정 이름은 확인 못 함)}"; done
@@ -817,7 +884,7 @@ open_apps() {
   local names='' herdr='' code=''
   [ -d "$HOME/Applications/Herdr.app" ] && herdr="$HOME/Applications/Herdr.app"
   [ -z "$herdr" ] && [ -d /Applications/Herdr.app ] && herdr=/Applications/Herdr.app
-  [ -d '/Applications/Visual Studio Code.app' ] && code='/Applications/Visual Studio Code.app'
+  [ "$ROLE" != Herdr ] && [ -d '/Applications/Visual Studio Code.app' ] && code='/Applications/Visual Studio Code.app'
   [ -n "$herdr" ] && names='Herdr'
   [ -n "$code" ] && names="${names:+$names · }VS Code"
   [ -n "$names" ] || return 0
@@ -844,8 +911,9 @@ show_results() {
 # ═══ 역할별 순서 ═══
 BASIC='clt brew git gitsetup node gh vscode python vercel supabase claude codex bypass shortcuts loginlink'
 STEPS_BASIC="$BASIC"
+STEPS_HERDR="$BASIC herdr herdrcore"
 STEPS_WORK="$BASIC herdr herdrcore sleep remote tailscale tslogin keyhelper"
-STEPS_CONTROL='clt brew git gitsetup vscode claude bypass shortcuts loginlink tailscale tslogin herdr sshkey pubkey remotekey sshtest herdrmachine'
+STEPS_CONTROL='clt brew git gitsetup node vscode claude bypass shortcuts loginlink tailscale tslogin herdr sshkey pubkey remotekey sshtest herdrmachine'
 ALL_KEYS="$BASIC herdr herdrcore sleep remote tailscale tslogin keyhelper sshkey pubkey remotekey sshtest herdrmachine"
 
 # ═══ 시작 ═══
@@ -878,12 +946,14 @@ if [ -z "$ROLE" ]; then
   say '    2. 작업 PC  — 항상 켜 두고 에이전트가 실제로 도는 Mac (맥미니 등)'
   say '    3. 조종 PC  — 원격으로 지시만 하는 Mac (노트북 등)'
   say '    4. 직접 고르기'
-  while true; do printf '  번호: '; n=$(read_tty) || exit 1; case "$n" in 1) ROLE='기본'; break ;; 2) ROLE='작업PC'; break ;; 3) ROLE='조종PC'; break ;; 4) ROLE='직접'; break ;; esac; done
+  say '    5. 기본 + Herdr — 1번에 Herdr 만 더함 (Tailscale·SSH 같은 원격 설정 없음)'
+  while true; do printf '  번호: '; n=$(read_tty) || exit 1; case "$n" in 1) ROLE='기본'; break ;; 2) ROLE='작업PC'; break ;; 3) ROLE='조종PC'; break ;; 4) ROLE='직접'; break ;; 5) ROLE='Herdr'; break ;; esac; done
 fi
 log "역할: $ROLE"
 
 case "$ROLE" in
   기본)   TITLE='기본 개발 도구만'; LIST="$STEPS_BASIC" ;;
+  Herdr)  TITLE='기본 + Herdr (이 Mac 에서만, 원격 없음)'; LIST="$STEPS_HERDR" ;;
   작업PC) TITLE='작업 PC (항상 켜 두고 에이전트가 실제로 도는 Mac)'; LIST="$STEPS_WORK"; CLAUDE_SETTINGS=1 ;;
   조종PC) TITLE='조종 PC (원격으로 지시만 하는 Mac)'; LIST="$STEPS_CONTROL" ;;
   직접)   TITLE='직접 고르기'; LIST=''; CLAUDE_SETTINGS=1
@@ -942,6 +1012,9 @@ for k in $SELECTED; do
     *)  bad "${ERR:-알 수 없는 오류}"; add_result "$name" '실패' "${ERR:-}" ;;
   esac
 done
+
+# 이미 있어서 설치를 건너뛴 도구도 새 터미널에서 찾을 수 있게 경로를 확인한다
+if [ "$DRYRUN" = 0 ] && { [ -x "$LOCAL_BIN/claude" ] || [ -x "$LOCAL_BIN/hc" ]; }; then ensure_local_bin; fi
 
 if [ "$CLAUDE_SETTINGS" = 1 ]; then
   say ''; say "${C}  [+] Claude Code 전역 설정 (선택)${N}"
