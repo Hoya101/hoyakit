@@ -54,11 +54,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -c "irm https://github.com/Hoya101
 
 | 프로그램 | 방법 |
 |---|---|
-| Git / Node.js LTS / GitHub CLI / VS Code / Python 3.12 / Tailscale / Codex | winget (`Git.Git`, `OpenJS.NodeJS.LTS`, `GitHub.cli`, `Microsoft.VisualStudioCode`, `Python.Python.3.12`, `Tailscale.Tailscale`, `OpenAI.Codex`) — 2026-12-20 확인 |
+| Git / Node.js LTS / GitHub CLI / VS Code / Python 3.12 / Tailscale | winget (`Git.Git`, `OpenJS.NodeJS.LTS`, `GitHub.cli`, `Microsoft.VisualStudioCode`, `Python.Python.3.12`, `Tailscale.Tailscale`) — 2026-12-20 확인 |
 | VS Code 한국어 팩 | `code --install-extension MS-CEINTL.vscode-language-pack-ko` |
 | Claude Code | 공식 `irm https://claude.ai/install.ps1 \| iex` |
 | Herdr | 공식 `irm https://releases.herdr.dev/app/install.ps1 \| iex` (herdr.dev/download) |
 | Aside 브라우저 (5번·직접 고르기) | winget 에 없어 공식 aside.com/download 의 설치 파일 → 서명(At Your Side Inc) 확인 후 실행. 윈도우 10 22H2 이상 |
+| Codex | 공식 `irm https://chatgpt.com/codex/install.ps1 \| iex`. winget 판(`OpenAI.Codex`)은 실행 파일만 있어 "no complete local package" 오류가 나서 쓰지 않음 (있으면 바꿈) |
 | Vercel CLI | `npm i -g vercel` |
 | Supabase CLI | GitHub `supabase/cli` 공식 배포 zip + `checksums.txt` 지문(SHA-256) 확인 → `%LOCALAPPDATA%\HoyaKit\bin` |
 

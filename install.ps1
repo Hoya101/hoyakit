@@ -33,12 +33,13 @@ $WingetIds = @{
     vscode    = 'Microsoft.VisualStudioCode'
     python    = 'Python.Python.3.12'
     tailscale = 'Tailscale.Tailscale'
-    codex     = 'OpenAI.Codex'
 }
 $VsCodeKoreanPack  = 'MS-CEINTL.vscode-language-pack-ko'
 $VsCodeExtensions  = @($VsCodeKoreanPack, 'pkief.material-icon-theme', 'openai.chatgpt', 'anthropic.claude-code')   # 한국어·아이콘·Codex·Claude Code
 $ClaudeNpmPkg      = '@anthropic-ai/claude-code'   # 공식 설치가 실패할 때만 쓰는 대안
 $CodexNpmPkg       = '@openai/codex'
+$CodexInstallCmd   = '$env:CODEX_NON_INTERACTIVE = ''1''; irm https://chatgpt.com/codex/install.ps1 | iex'   # OpenAI 공식 (github.com/openai/codex README)
+$CodexWingetId     = 'OpenAI.Codex'                # 예전에 쓰던 winget 판 — 지울 때만 쓴다
 $LatestPs1Url      = 'https://github.com/Hoya101/hoyakit/releases/latest/download/install.ps1'
 $MinWinBuild       = 17763                         # 윈도우 10 1809 이상
 $ClaudeInstallCmd  = 'irm https://claude.ai/install.ps1 | iex'                    # Claude Code 공식 설치 명령
@@ -520,11 +521,40 @@ Add-Step @{ Key = 'claude'; Name = 'Claude Code'; Desc = "공식 설치 명령: 
         Say-Ok "claude --version → $($v.Out)"; 'OK'
     } }
 
-Add-Step @{ Key = 'codex'; Name = 'Codex'; Optional = $true; Default = $false; Desc = "winget $($WingetIds.codex) (OpenAI 공식) — 확인 없이 실행하는 설정은 하지 않음"
-    Check = { (Test-Cmd 'codex') -or (Test-WingetInstalled $WingetIds.codex) }
+function Test-CodexIncomplete {
+    # winget 판은 실행 파일만 들어 있어 켤 때 "no complete local package" 오류가 난다 (2026-12 확인)
+    foreach ($r in @((Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages'), (Join-Path $env:ProgramFiles 'WinGet\Packages'))) {
+        foreach ($d in @(Get-ChildItem -Path (Join-Path $r 'OpenAI.Codex_*') -Directory -ErrorAction SilentlyContinue)) {
+            if (-not (Test-Path (Join-Path $d.FullName 'codex-package.json'))) { return $true }
+        }
+    }
+    return $false
+}
+Add-Step @{ Key = 'codex'; Name = 'Codex'; Optional = $true; Default = (Test-CodexIncomplete)   # 고칠 게 있으면 기본값 예
+    Desc = "OpenAI 공식 설치 명령 (chatgpt.com/codex/install.ps1) — 예전 winget 판이 있으면 바꿈. 확인 없이 실행하는 설정은 하지 않음"
+    Check = { (Test-Cmd 'codex') -and -not (Test-CodexIncomplete) }
     Run = {
-        try { Install-Winget $WingetIds.codex }
-        catch { Say-Warn "winget 설치 실패: $($_.Exception.Message) → npm 으로 대신 설치합니다."; Install-NpmGlobal $CodexNpmPkg; 'OK' }
+        $bin = Join-Path $env:LOCALAPPDATA 'Programs\OpenAI\Codex\bin'
+        Say-Info '내려받는 중입니다. 파일이 커서 몇 분 걸릴 수 있어요.'
+        $r = Invoke-ChildPs $CodexInstallCmd
+        Write-Log $r.Out
+        if (Test-Path (Join-Path $bin 'codex.exe')) { Add-UserPath $bin }
+        else {
+            Say-Warn '공식 설치가 되지 않아 npm 으로 대신 설치합니다.'
+            Install-NpmGlobal $CodexNpmPkg
+        }
+        # 새 판이 깔린 뒤에만 예전 winget 판을 지운다 (로그인 정보 ~\.codex 는 그대로)
+        if (Test-CodexIncomplete) {
+            Say-Info '켜지지 않는 예전 winget 판을 지웁니다. 로그인 정보는 그대로 남습니다.'
+            & winget uninstall --id $CodexWingetId --exact --silent --accept-source-agreements --disable-interactivity | Out-Host
+            Update-SessionPath
+            if (Test-CodexIncomplete) { throw "예전 winget 판을 지우지 못했습니다. 열려 있는 Codex 를 모두 닫고 다시 실행하세요. (직접: winget uninstall --id $CodexWingetId)" }
+        }
+        $v = Invoke-ChildPs 'codex --version'
+        if ($v.Code -ne 0) { throw "설치 후 codex --version 이 실행되지 않습니다. 새 창에서 다시 확인하세요. $($v.Out)" }
+        Say-Ok "codex --version → $($v.Out)"
+        Say-Info 'Herdr·VS Code 를 열어 뒀다면 완전히 껐다가 다시 열어야 새 Codex 를 찾습니다.'
+        'OK'
     } }
 
 Add-Step @{ Key = 'bypass'; Name = 'Claude·Codex 전역 bypass (묻지 않고 실행)'; Optional = $true; Default = $false
