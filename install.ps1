@@ -382,6 +382,57 @@ function Invoke-ChildPs([string]$Command) {
     return @{ Code = $LASTEXITCODE; Out = $o.Trim() }
 }
 
+# ── 한글 컴퓨터 이름 보정 ──
+#  Vercel CLI 는 컴퓨터 이름을 통신 머리말에 그대로 넣어서, 이름에 한글이 있으면 로그인·토큰 갱신이
+#  "Cannot convert argument to a ByteString" 오류로 죽는다 (69.10.0 에서 재현, 2026-12-28).
+#  컴퓨터 이름은 그대로 두고 vercel 을 실행할 때만 영문 이름(HOYA-PC)을 보여 주는 실행 파일을 PATH 맨 앞에 둔다.
+$VercelShimDir = Join-Path $env:LOCALAPPDATA 'HoyaKit\shim'
+function Test-NonAsciiHost {
+    $n = "$env:COMPUTERNAME"
+    try { $n += [Net.Dns]::GetHostName() } catch {}
+    try { $n += (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters' -ErrorAction Stop).Hostname } catch {}
+    return ($n -match '[^\x00-\x7F]')
+}
+function Get-RealVercelDir {
+    # 보정 파일이 아닌 진짜 vercel.cmd 가 있는 폴더
+    foreach ($c in @(Get-Command vercel.cmd -All -CommandType Application -ErrorAction SilentlyContinue)) {
+        $d = Split-Path $c.Source
+        if ($d.TrimEnd('\') -ne $VercelShimDir) { return $d.TrimEnd('\') }
+    }
+    return $null
+}
+function Test-VercelShimNeeded {
+    if (-not (Test-NonAsciiHost) -or -not (Get-RealVercelDir)) { return $false }
+    $first = Get-Command vercel.cmd -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    return ((Split-Path $first.Source).TrimEnd('\') -ne $VercelShimDir)
+}
+function Install-VercelShim {
+    $real = Get-RealVercelDir
+    New-Item -ItemType Directory -Force $VercelShimDir | Out-Null
+    # 사용자 폴더 이름이 한글이어도 깨지지 않게 %APPDATA% 로 적는다
+    $cmdDir = $real; $shDir = "`$(cygpath -u '$real')"
+    if ($real.StartsWith($env:APPDATA, [StringComparison]::OrdinalIgnoreCase)) {
+        $rest = $real.Substring($env:APPDATA.Length)
+        $cmdDir = "%APPDATA%$rest"; $shDir = "`$(cygpath -u `"`$APPDATA`")$($rest.Replace('\', '/'))"
+    }
+    $oem = [Text.Encoding]::GetEncoding([Globalization.CultureInfo]::CurrentCulture.TextInfo.OEMCodePage)
+    $utf8 = New-Object System.Text.UTF8Encoding $false
+    # setlocal 을 쓰면 안 된다: npm 의 vercel.cmd 가 중간에 설정을 되돌려 보정이 풀린다
+    foreach ($n in 'vercel', 'vc') {
+        [IO.File]::WriteAllText((Join-Path $VercelShimDir "$n.cmd"), "@echo off`r`nset `"_CLUSTER_NETWORK_NAME_=HOYA-PC`"`r`n`"$cmdDir\$n.cmd`" %*`r`n", $oem)
+        [IO.File]::WriteAllText((Join-Path $VercelShimDir $n), "#!/bin/sh`nexport _CLUSTER_NETWORK_NAME_=HOYA-PC`nexec `"$shDir/$n`" `"`$@`"`n", $utf8)   # Git Bash (Claude Code) 용
+    }
+    # 진짜 vercel 보다 먼저 찾게 사용자 PATH 맨 앞에 넣는다
+    $u = @("$([Environment]::GetEnvironmentVariable('Path', 'User'))" -split ';' | Where-Object { $_ -and $_ -ne $VercelShimDir })
+    [Environment]::SetEnvironmentVariable('Path', ((@($VercelShimDir) + $u) -join ';'), 'User')
+    $env:Path = "$VercelShimDir;$env:Path"
+    Say-Ok '컴퓨터 이름이 한글이라 Vercel 이 멈추는 문제를 보정했습니다. (컴퓨터 이름은 그대로)'
+    Say-Info "되돌리기: $VercelShimDir 폴더를 지우면 됩니다."
+    foreach ($p in ("$([Environment]::GetEnvironmentVariable('Path', 'Machine'))" -split ';')) {
+        if ($p -and (Test-Path (Join-Path $p 'vercel.cmd') -ErrorAction SilentlyContinue)) { Say-Warn "vercel 이 시스템 폴더($p)에도 있어 새 창에서는 보정이 안 먹을 수 있습니다. 그러면 컴퓨터 이름을 영문으로 바꾸세요." }
+    }
+}
+
 function Get-TailscaleIp {
     $ErrorActionPreference = 'Continue'
     $ts = Get-Command tailscale -ErrorAction SilentlyContinue
@@ -485,13 +536,19 @@ Add-Step @{ Key = 'python'; Name = 'Python 3.12'; Optional = $true; Default = $t
     Run = { Install-Winget $WingetIds.python } }
 
 Add-Step @{ Key = 'vercel'; Name = 'Vercel CLI'; Optional = $true; Default = $true; Desc = 'npm i -g vercel — 웹사이트 배포 도구 (Node.js 필요)'
-    Check = { Test-Cmd 'vercel' }
+    Check = { (Test-Cmd 'vercel') -and -not (Test-VercelShimNeeded) -and (Test-QuietExit 'vercel.cmd' @('--version')) }
     Run = {
         Update-SessionPath
         if (-not (Test-Cmd 'npm')) { throw 'npm 이 없습니다. Node.js 를 먼저 설치하세요.' }
-        & npm.cmd install -g vercel | Out-Host
-        if ($LASTEXITCODE -ne 0) { throw "npm 설치가 오류로 끝났습니다 (코드 $LASTEXITCODE)" }
-        Update-SessionPath; 'OK'
+        if (-not (Test-QuietExit 'vercel.cmd' @('--version'))) {
+            & npm.cmd install -g vercel | Out-Host
+            if ($LASTEXITCODE -ne 0) { throw "npm 설치가 오류로 끝났습니다 (코드 $LASTEXITCODE)" }
+            Update-SessionPath
+        }
+        if (Test-VercelShimNeeded) { Install-VercelShim }
+        $v = Invoke-ChildPs 'vercel.cmd --version'
+        if ($v.Code -ne 0) { throw "설치 후 vercel --version 이 실행되지 않습니다. 새 창에서 다시 확인하세요. $($v.Out)" }
+        'OK'
     } }
 
 Add-Step @{ Key = 'supabase'; Name = 'Supabase CLI'; Optional = $true; Default = $true; Desc = "GitHub $SupabaseRepo 공식 배포 zip + 지문(SHA-256) 확인 → $KitBin"
@@ -1306,6 +1363,9 @@ function Invoke-AccountLogins {
     Say '  ── 계정 로그인 ──' 'Green'
     Say-Info '로그인 안 된 것은 로그인하고, 잘못 연결된 계정은 바꿀 수 있습니다. 나중에 하려면 -Login 옵션으로 다시 실행하세요.'
     Update-SessionPath
+    if (Test-VercelShimNeeded) {   # 예전 판으로 깐 PC 도 -Login 만으로 고쳐지게
+        if ($DryRun) { Say-Info '(할 일) 컴퓨터 이름이 한글이라 Vercel 보정 파일을 만듦' } else { Install-VercelShim }
+    }
     $installed = @($Logins.Keys | Where-Object { Test-Cmd $Logins[$_].Exe })
     $in = @()
     foreach ($k in $installed) {
